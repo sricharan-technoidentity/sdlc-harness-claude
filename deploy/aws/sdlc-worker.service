@@ -1,0 +1,68 @@
+# Sandcastle x Temporal worker.
+#
+# Two facts about this unit are load-bearing:
+#
+# 1. Requires=docker.service. The worker's startup path calls `docker ps` (the
+#    orphan reaper) before it polls anything, and every runAgent is a container.
+#    A worker that starts before dockerd reaps nothing and fails its first
+#    activity.
+#
+# 2. TimeoutStopSec is the drain window, and it only means something because
+#    lib/worker.ts hands SIGTERM to Worker.shutdown() rather than exiting on the
+#    spot. systemd sends SIGKILL when this expires; the crash-orphan reaper on
+#    the next boot is what covers that case.
+[Unit]
+Description=Sandcastle x Temporal agent worker
+Documentation=file:///opt/sdlc-harness/docs/deployment.md
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ec2-user
+Group=ec2-user
+
+WorkingDirectory=/opt/sdlc-harness
+
+# Secrets arrive here from Secrets Manager at boot, mode 0400. They are read
+# into the process environment and passed to the sandbox container via
+# docker({ env }) -- they never enter a Temporal payload. See invariant 3.
+EnvironmentFile=/etc/sdlc-harness.env
+
+# tsx's shebang resolves `node` from PATH, and systemd units start with a
+# minimal one that does not include our tarball install.
+Environment=PATH=/usr/local/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+Environment=NODE_ENV=production
+
+# `node --import tsx`, NOT the tsx CLI. The tsx launcher forks a child and the
+# real worker lives in that child, so systemd's MainPID would be a wrapper: on
+# stop, systemd SIGTERMs the wrapper, the wrapper forwards and exits at once,
+# systemd sees MainPID gone and SIGKILLs the cgroup -- terminating a 600s drain
+# after about a second. Measured; see docs/aws-verification.md F4.
+ExecStart=/usr/local/node/bin/node --import tsx src/example/worker.ts
+
+# A worker that dies is a worker not draining its pinned queue, and every
+# workflow pinned to it is stuck until scheduleToStartTimeout fires. Restart
+# fast; the new process gets a new pid, therefore a new pinned queue, which is
+# the correct behaviour -- its registry is empty.
+Restart=on-failure
+RestartSec=5s
+
+KillSignal=SIGTERM
+# `mixed`, deliberately: SIGTERM goes to the main process only. The worker
+# shells out to git and docker while draining, and `control-group` would signal
+# those mid-operation. Agent containers are unaffected either way -- they live
+# in docker.service's cgroup, not this one.
+KillMode=mixed
+# Distinct token style on purpose. provision.sh rewrites every __NAME__ in
+# user-data.sh, which would otherwise also rewrite the sed PATTERN user-data
+# uses on this file -- turning it into a no-op and leaving this line literal.
+TimeoutStopSec=@@DRAIN_SECONDS@@
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sdlc-worker
+
+[Install]
+WantedBy=multi-user.target

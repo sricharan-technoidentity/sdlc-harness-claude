@@ -17,12 +17,66 @@ import { createActivities } from '#lib/activities';
 import * as registry from '#lib/registry';
 import { initOwnership, reapOrphans } from '#lib/reaper';
 
+/**
+ * What SIGTERM means to a worker holding live sandboxes.
+ *
+ * `Worker.shutdown()` stops polling at once, so no NEW work arrives either way.
+ * These two numbers govern what happens to work already in flight:
+ *
+ *   graceMs  how long a running activity may keep going before Core cancels it
+ *            with CancelledFailure('WORKER_SHUTDOWN'). The SDK default is 0 —
+ *            i.e. cancel immediately — which is almost never what you want on a
+ *            host that may be holding a 20-minute agent run.
+ *
+ *   forceMs  hard deadline. Past this the worker throws
+ *            GracefulShutdownPeriodExpiredError and abandons cleanup, so it must
+ *            sit above graceMs with room for teardown.
+ *
+ * A cancelled runAgent does not lose work: the commits are on
+ * `agent/<workflowId>` (invariant 1). It costs a re-clone, a fresh container,
+ * and a restarted agent conversation — plus the 60s scheduleToStartTimeout the
+ * workflow must wait out before it gives up on this worker's pinned queue.
+ */
+export interface DrainPolicy {
+  graceMs: number;
+  forceMs: number;
+}
+
+/**
+ * The intended drain policy: let a healthy run finish, cut off a wedged one.
+ *
+ * NOT IN EFFECT TODAY. These values are passed to Worker.create() as
+ * shutdownGraceTime/shutdownForceTime, and they are the right values — but the
+ * SIGTERM handler in run() exits before the SDK can honour them. Fixing that is
+ * open work; see docs/aws-verification.md F4 for two failed attempts and the
+ * evidence from each. Kept here rather than deleted so the policy decision
+ * survives, and so the fix is a change to one function instead of a rediscovery.
+ *
+ * 600s is not an arbitrary round number — it is the bound sandcastle already
+ * applies to agent idleness (`AgentIdleTimeoutError`). An agent still making
+ * progress finishes inside it; one that has stopped making progress was going
+ * to fail at the same mark anyway. Force sits above grace with room for
+ * container teardown, so the worker gives up deliberately rather than being
+ * killed mid-cleanup.
+ *
+ * Callers deploying this elsewhere should revisit both numbers together with
+ * systemd's TimeoutStopSec (see deploy/aws/sdlc-worker.service), which must
+ * exceed `forceMs` — otherwise systemd SIGKILLs the process before it can
+ * abandon cleanup on its own terms, and the containers become crash-orphans for
+ * the next boot's reaper.
+ */
+export function drainPolicy(): DrainPolicy {
+  return { graceMs: 600_000, forceMs: 660_000 };
+}
+
 export interface SandcastleWorkerOptions {
   connection: NativeConnection;
   namespace: string;
   sharedTaskQueue: string;
   /** Absolute path to the workflows entry point. */
   workflowsPath: string;
+  /** Overrides {@link drainPolicy} — tests use this to drain instantly. */
+  drain?: DrainPolicy;
   /** Defaults to docker() with the image from SANDCASTLE_IMAGE. */
   sandbox?: SandboxProvider;
   /** Defaults to claudeCode() with the model from AGENT_MODEL. */
@@ -74,12 +128,16 @@ export async function createSandcastleWorkers(
     logRoot,
   });
 
+  const drain = options.drain ?? drainPolicy();
+
   const shared = await Worker.create({
     connection: options.connection,
     namespace: options.namespace,
     taskQueue: options.sharedTaskQueue,
     workflowsPath: options.workflowsPath,
     activities,
+    shutdownGraceTime: drain.graceMs,
+    shutdownForceTime: drain.forceMs,
   });
 
   // No workflowsPath: this worker only serves pinned activities, so it needs no
@@ -89,6 +147,8 @@ export async function createSandcastleWorkers(
     namespace: options.namespace,
     taskQueue: uniqueQueue,
     activities,
+    shutdownGraceTime: drain.graceMs,
+    shutdownForceTime: drain.forceMs,
   });
 
   const stopReaper = registry.startReaper();
@@ -96,10 +156,30 @@ export async function createSandcastleWorkers(
   return {
     uniqueTaskQueue: uniqueQueue,
     async run() {
+      // SIGTERM stops this worker PROMPTLY. It does not drain.
+      //
+      // Do not read the drainPolicy() values above as a promise that in-flight
+      // agent runs are allowed to finish — they are not, today. Two attempts to
+      // make them are recorded in docs/aws-verification.md F4; both produced a
+      // worker that logged a 600-second drain and then killed the agent inside
+      // one second, which is worse than not claiming to drain at all.
+      //
+      // What this costs: a planned stop (rolling deploy, instance refresh,
+      // scale-in) discards in-flight runs. It costs re-work, never the work —
+      // the commits are on agent/<workflowId>, so the workflow re-provisions and
+      // completes (invariant 1, proven by the Gate 3 termination drill). The
+      // bill is a fresh clone, a fresh container, a restarted agent
+      // conversation, and the ~3m45s heartbeat detection before recovery starts.
+      //
+      // Closing workspaces explicitly is the part that does matter: containers
+      // outlive this process otherwise, and a crash-orphan is only collected by
+      // the next worker's startup reaper.
       const shutdown = async (signal: string) => {
-        console.log(`\n[worker] ${signal} — closing ${registry.size()} workspace(s) before exit.`);
+        console.log(
+          `\n[worker] ${signal} — stopping; closing ${registry.size()} workspace(s). ` +
+            `In-flight agent runs are NOT drained (see docs/aws-verification.md F4).`,
+        );
         stopReaper();
-        // Containers outlive the process unless we close them explicitly.
         await registry.closeAll();
         process.exit(0);
       };

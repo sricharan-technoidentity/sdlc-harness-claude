@@ -10,6 +10,15 @@ FROM node:22-bookworm-slim
 ARG AGENT_UID=1000
 ARG AGENT_GID=1000
 
+# NOTE: this step needs outbound port 80. Debian's apt sources are plain http,
+# and this base image ships no ca-certificates bundle -- so rewriting them to
+# https does not work either: apt would need the CA store it is being used to
+# install. (npm works over https here regardless, because Node carries its own
+# CA store rather than using the system one.)
+#
+# Building the image ON the worker is a POC shortcut. The production fix is to
+# build once in CI, push to ECR, and have workers `docker pull` over 443 -- then
+# no worker ever needs apt or port 80. See docs/aws-verification.md F1.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       git curl ca-certificates jq ripgrep less procps openssh-client \
     && rm -rf /var/lib/apt/lists/*
