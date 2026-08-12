@@ -23,3 +23,6 @@ dist/
 *.swp
 .idea/
 .vscode/
+
+# Internal memo — stays on this machine, never in the shared repo.
+docs/internal-summary.md
