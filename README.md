@@ -97,6 +97,9 @@ Not claims — measurements. Each row links to where it was taken:
 | **The fleet needs zero inbound rules** — no SSH, no bastion; access via SSM | [aws-verification](docs/aws-verification.md), [deploy/aws/](deploy/aws/) |
 | **The core is reusable**: a second pipeline (CVE fleet remediation) was built without touching `lib/` | `src/example/cve-workflows.ts` |
 
+What has **not** been proven is listed too — see [What is not validated](#what-is-not-validated),
+Bedrock first.
+
 ---
 
 ## Quick start
@@ -157,11 +160,16 @@ same `lib/`, without modifying it.
 
 ---
 
-## Where this fits in an SDLC
+## Example use cases in an SDLC
 
-**Pipeline patterns** — the two built ones generalize:
+The general shape is: **anything you can express as _clone → agent works from a prompt → a
+verifiable check → human gate → PR_ can be a pipeline on this core.** The prompt and the output
+schema are the only parts specific to a use case; durability, isolation, affinity, retries, the
+gate, and the audit trail come from `lib/` unchanged.
 
-| Use case | Trigger | Shape | Status |
+The rows below are illustrations of that shape — a starting point, not a catalog:
+
+| Example | Trigger | Shape | Status |
 |---|---|---|---|
 | Issue → PR | Ticket filed | Agent fixes · human gate · PR | **Built** — `issueToPr` |
 | CVE / advisory remediation | Scanner alert (Dependabot, Snyk) | Fan-out per repo · pre-check · auto-approve manifest-only | **Built** — `remediateFleet` |
@@ -395,6 +403,21 @@ pinned activities go nowhere and the test hangs. That is affinity behaving corre
 | One clone per repo per worker | A large monorepo across many workers wants a shared cache or bare mirror | |
 | Container-in-container | Containerised workers need a mounted Docker socket or rootless Podman; the demo runs workers on the host | |
 | Agent prose can contain short code fragments | See "The limit of invariant 3" | |
+
+---
+
+## What is not validated
+
+Distinct from limitations: these are paths the design *claims* to support but that no run has ever
+exercised. Treat each as an assumption until it has its own gate.
+
+| Claim | Reality today | Where discussed |
+|---|---|---|
+| **Bedrock (or Vertex) as the model path** — the primary gap. Inference inside your own cloud boundary is what makes this reviewable against production source, and the swap is sketched as one `claudeCode(…, { env: { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION } })` injection point | **Every verified run called `api.anthropic.com` with a consumer API key.** The sketch has never been run — model id mapping, IAM auth from the container, and heartbeat cadence under Bedrock latency are all unproven | [docs/enterprise.md](docs/enterprise.md) — it is item 1 of the suggested order: "blocks review otherwise" |
+| Container egress allow-listing | The agent container has open egress. `docker({ network })` is named as the single highest-leverage control and has never been applied | [docs/enterprise.md](docs/enterprise.md) |
+| Workflow versioning across a deploy | The 7-day gate guarantees deploys land mid-execution; `patched()` / Worker Versioning is recommended but has never been exercised against a parked workflow | [docs/deployment.md](docs/deployment.md), must-fix list |
+| Cross-language consumption (Model B) | The Python `start_workflow` snippet is illustrative — no non-TypeScript client has ever started a run, and Nexus is untouched | [docs/deployment.md](docs/deployment.md), Model B |
+| Scale | Activity concurrency is unbounded (Temporal's default 100 per worker); no host has run more than a handful of concurrent sandboxes, and monorepo clone economics are unmeasured | [docs/deployment.md](docs/deployment.md), must-fix list |
 
 ---
 
