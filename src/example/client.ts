@@ -18,11 +18,36 @@ const has = (name: string) => args.includes(`--${name}`);
 const config = loadTemporalConfig();
 const client = await connectClient(config);
 
-const kind = has('issue') ? 'issue' : has('smoke') ? 'smoke' : 'ping';
+const kind = has('fleet') ? 'fleet' : has('issue') ? 'issue' : has('smoke') ? 'smoke' : 'ping';
 const workflowId = `${kind}-${Date.now()}`;
 
 let handle;
-if (kind === 'issue') {
+if (kind === 'fleet') {
+  // npm run start -- --fleet <repo,repo,…> --package lodash --fixed 4.17.21 [--advisory GHSA-…]
+  const repos = (flag('fleet') ?? '').split(',').map((r) => r.trim()).filter(Boolean);
+  if (repos.length === 0) {
+    throw new Error('Usage: npm run start -- --fleet <repo1,repo2> --package <name> --fixed <version>');
+  }
+
+  handle = await client.workflow.start('remediateFleet', {
+    args: [
+      {
+        repos,
+        advisory: {
+          id: flag('advisory') ?? 'GHSA-DEMO-0001',
+          package: flag('package') ?? 'lodash',
+          vulnerableRange: flag('vulnerable') ?? '< 4.17.21',
+          fixedVersion: flag('fixed') ?? '4.17.21',
+          summary: flag('advisory-summary') ?? 'Prototype pollution in a widely used utility library.',
+        },
+        maxConcurrent: Number(flag('concurrency') ?? 3),
+        autoApproveManifestOnly: !has('require-approval'),
+      },
+    ],
+    taskQueue: config.taskQueue,
+    workflowId,
+  });
+} else if (kind === 'issue') {
   const repoUrl = flag('repo');
   const issueNumber = Number(flag('issue'));
   const issueTitle = flag('title') ?? `Issue ${issueNumber}`;

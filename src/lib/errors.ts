@@ -29,6 +29,10 @@ const NON_RETRYABLE_TAGS = new Set([
   'PromptError', // prompt file missing or malformed
   'ValidationError', // caller passed something structurally invalid
   'InvalidArgumentError',
+  // The token cannot write to this remote. No number of retries grants it
+  // access, and retrying buries the real cause — a credential scope problem —
+  // under three identical 403s.
+  'PushDeniedError',
 ]);
 
 /**

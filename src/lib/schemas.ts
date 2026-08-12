@@ -53,7 +53,22 @@ export const implementReport = z.object({
 
 export type ImplementReport = z.infer<typeof implementReport>;
 
-export const schemas = { implementReport } as const;
+/** What the agent reports after a dependency-remediation pass. */
+export const remediationReport = z.object({
+  summary: prose('summary', 600),
+  /** Manifests and lockfiles touched. Paths only. */
+  filesChanged: z.array(z.string().max(200)).max(50),
+  /** What the dependency was moved from and to — the audit-relevant fact. */
+  fromVersion: z.string().max(50).optional(),
+  toVersion: z.string().max(50).optional(),
+  /** True when the bump required source changes, not just a manifest edit. */
+  requiredCodeChanges: z.boolean(),
+  caveats: z.array(prose('caveats', 300)).max(10).optional(),
+});
+
+export type RemediationReport = z.infer<typeof remediationReport>;
+
+export const schemas = { implementReport, remediationReport } as const;
 
 export type SchemaName = keyof typeof schemas;
 

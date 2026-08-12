@@ -21,6 +21,10 @@ import { sharedActivities, withWorkspace } from '#lib/workflow';
 import type { PublishResult } from '#lib/types';
 import type { ImplementReport } from '#lib/schemas';
 
+// Temporal registers every workflow exported from this entry point, so the
+// fleet-remediation pipeline is registered by re-exporting it here.
+export * from './cve-workflows.js';
+
 /* ------------------------------------------------------------------ *
  * Phase 1 / 2 gates — kept because they are the cheapest way to prove
  * connectivity and the sandbox path independently of the agent.

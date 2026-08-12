@@ -319,8 +319,17 @@ export function createActivities(deps: ActivityDeps) {
         ctx.heartbeat({ stage: 'pushing' });
         const push = await entry.sandbox.exec(`git push -u origin ${entry.branch} 2>&1`);
         if (push.exitCode !== 0) {
-          throw Object.assign(new Error(`git push failed: ${tail(push.stdout, 500)}`), {
-            name: 'PushError',
+          const output = tail(push.stdout, 500);
+          // A push can fail transiently (network, remote hiccup) or permanently
+          // (the token cannot write here). Retrying the second kind burns three
+          // container round-trips to be told "403" three times, and buries the
+          // real cause — a credential scope problem — under retry noise.
+          const denied =
+            /403|not granted|permission denied|authentication failed|could not read Username/i.test(
+              output,
+            );
+          throw Object.assign(new Error(`git push failed: ${output}`), {
+            name: denied ? 'PushDeniedError' : 'PushError',
           });
         }
 
