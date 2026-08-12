@@ -7,7 +7,12 @@
  * `vercel()` is a call-site change rather than an edit here.
  */
 import { Context } from '@temporalio/activity';
-import { createSandbox, type AgentProvider, type SandboxProvider } from '@ai-hero/sandcastle';
+import {
+  createSandbox,
+  findClaudeSessionOnHost,
+  type AgentProvider,
+  type SandboxProvider,
+} from '@ai-hero/sandcastle';
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -173,15 +178,33 @@ export function createActivities(deps: ActivityDeps) {
         `${input.workspaceId}-agent-${ctx.info.attempt}.log`,
       );
 
-      // Seam 3. Anything the previous attempt checkpointed before dying.
+      // Seam 3. Two sources, in priority order:
+      //   - input.resumeSession: the WORKFLOW threading context across loop
+      //     iterations, so a second attempt knows what the first one did
+      //   - heartbeatDetails: an activity RETRY picking up where it died
       const previous = ctx.info.heartbeatDetails as AgentCheckpoint | undefined;
-      const resumeSession = input.resumeSession ?? previous?.sessionId;
+      const requestedSession = input.resumeSession ?? previous?.sessionId;
 
-      if (resumeSession) {
-        console.log(
-          `[runAgent] attempt ${ctx.info.attempt}: resuming session ${resumeSession} ` +
-            `(prior attempt reached iteration ${previous?.iteration ?? '?'})`,
-        );
+      // Resume requires the session JSONL on THIS host. After a re-provision
+      // onto a different worker it will not be there, and passing a missing id
+      // fails the run. Degrade to a fresh conversation instead: the commits are
+      // on the branch either way (invariant 1), so continuity is a bonus, not a
+      // requirement.
+      let resumeSession: string | undefined;
+      if (requestedSession) {
+        const found = await findClaudeSessionOnHost(requestedSession).catch(() => undefined);
+        if (found?.path) {
+          resumeSession = requestedSession;
+          console.log(
+            `[runAgent] attempt ${ctx.info.attempt}: resuming session ${resumeSession} ` +
+              `(prior attempt reached iteration ${previous?.iteration ?? '?'})`,
+          );
+        } else {
+          console.warn(
+            `[runAgent] session ${requestedSession} is not on this host — ` +
+              `starting a fresh conversation. Prior commits remain on the branch.`,
+          );
+        }
       }
 
       const checkpoint: AgentCheckpoint = {

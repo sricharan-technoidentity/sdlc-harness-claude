@@ -86,7 +86,16 @@ export interface IssueToPrInput {
 export interface IssueToPrResult {
   branch: string;
   attempts: number;
-  report?: ImplementReport;
+  /**
+   * One report per attempt, in order — NOT just the last.
+   *
+   * Returning only the final attempt's report produced a PR body that
+   * contradicted its own diff: attempt 1 fixed the bug, attempt 2 (a fresh
+   * agent) fixed an unrelated test-script problem and accurately reported only
+   * its own work, which then became the whole run's summary. A confidently
+   * wrong narrative is worse than none in an audit record.
+   */
+  reports: ImplementReport[];
   publish: PublishResult;
 }
 
@@ -128,7 +137,8 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
 
   return withWorkspace({ repoUrl: input.repoUrl, branch }, async (ws) => {
     let failureTail: string | undefined;
-    let report: ImplementReport | undefined;
+    let priorSession: string | undefined;
+    const reports: ImplementReport[] = [];
     let attempt = 0;
 
     // The workflow owns the loop rather than passing maxIterations to the
@@ -147,10 +157,17 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
           ISSUE_BODY: input.issueBody ?? '',
           PREVIOUS_FAILURE: failureTail ?? '',
         },
+        // Continue the previous attempt's conversation so the agent remembers
+        // its own earlier work. Without this each attempt is a cold agent that
+        // rediscovers the repo — and reports as if it were the only one.
+        // Falls back to a fresh session if the worker changed.
+        resumeSession: priorSession,
         output: { tag: 'report', schemaName: 'implementReport' },
       });
 
-      report = run.output as ImplementReport | undefined;
+      priorSession = run.sessionId;
+      const report = run.output as ImplementReport | undefined;
+      if (report) reports.push(report);
       status.report = report;
 
       status.stage = 'testing';
@@ -204,10 +221,53 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
     status.stage = 'publishing';
     const publish = await ws.publish({
       title: `Fix #${input.issueNumber}: ${input.issueTitle}`,
-      body: report?.summary,
+      body: prBody(input, reports, attempt),
     });
 
     status.stage = 'done';
-    return { branch: ws.branch, attempts: attempt, report, publish };
+    return { branch: ws.branch, attempts: attempt, reports, publish };
   });
+}
+
+/**
+ * Compose the PR description from EVERY attempt.
+ *
+ * The reviewer is told plainly that these are the agent's own claims and that
+ * the diff is the authority. An agent-written summary presented as fact is how
+ * a reviewer ends up approving the narrator instead of the change.
+ */
+function prBody(input: IssueToPrInput, reports: ImplementReport[], attempts: number): string {
+  const lines = [`Closes #${input.issueNumber}.`, ''];
+
+  if (reports.length === 0) {
+    lines.push('_The agent produced no structured report. Review the diff directly._');
+  } else if (reports.length === 1) {
+    lines.push(reports[0]!.summary);
+  } else {
+    lines.push(
+      `Completed in ${attempts} attempts. Each attempt's own account follows —`,
+      `later attempts may not describe work done by earlier ones.`,
+      '',
+    );
+    reports.forEach((report, index) => {
+      lines.push(`**Attempt ${index + 1}** — ${report.summary}`);
+      if (report.filesChanged.length) lines.push(`  - touched: ${report.filesChanged.join(', ')}`);
+      lines.push('');
+    });
+  }
+
+  const caveats = reports.flatMap((r) => r.caveats ?? []);
+  if (caveats.length) {
+    lines.push('', '**Caveats raised by the agent**', ...caveats.map((c) => `- ${c}`));
+  }
+
+  lines.push(
+    '',
+    '---',
+    '_Opened by a sandboxed agent orchestrated by Temporal, and approved by a human before',
+    'publication. The text above is the agent\'s own account of its work — **the diff is the',
+    'authority**. Full run history, including every attempt and the approval, is in the workflow',
+    'event log._',
+  );
+  return lines.join('\n');
 }
