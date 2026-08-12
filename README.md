@@ -414,9 +414,7 @@ exercised. Treat each as an assumption until it has its own gate.
 | Claim | Reality today | Where discussed |
 |---|---|---|
 | **Bedrock (or Vertex) as the model path** — the primary gap. Inference inside your own cloud boundary is what makes this reviewable against production source, and the swap is sketched as one `claudeCode(…, { env: { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION } })` injection point | **Every verified run called `api.anthropic.com` with a consumer API key.** The sketch has never been run — model id mapping, IAM auth from the container, and heartbeat cadence under Bedrock latency are all unproven | [docs/enterprise.md](docs/enterprise.md) — it is item 1 of the suggested order: "blocks review otherwise" |
-| Container egress allow-listing | The agent container has open egress. `docker({ network })` is named as the single highest-leverage control and has never been applied | [docs/enterprise.md](docs/enterprise.md) |
 | Workflow versioning across a deploy | The 7-day gate guarantees deploys land mid-execution; `patched()` / Worker Versioning is recommended but has never been exercised against a parked workflow | [docs/deployment.md](docs/deployment.md), must-fix list |
-| Cross-language consumption (Model B) | The Python `start_workflow` snippet is illustrative — no non-TypeScript client has ever started a run, and Nexus is untouched | [docs/deployment.md](docs/deployment.md), Model B |
 | Scale | Activity concurrency is unbounded (Temporal's default 100 per worker); no host has run more than a handful of concurrent sandboxes, and monorepo clone economics are unmeasured | [docs/deployment.md](docs/deployment.md), must-fix list |
 
 ---
