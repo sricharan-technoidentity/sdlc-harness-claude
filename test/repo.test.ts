@@ -10,6 +10,11 @@
  * at inputs. These tests stop it recurring.
  */
 import { describe, expect, it } from 'vitest';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import { ensureRepo, repoDirName } from '#lib/repo';
 
 describe('repoUrl credential guard', () => {
@@ -55,6 +60,53 @@ describe('repoUrl credential guard', () => {
       repoRoot: '/tmp/sandcastle-test-noexist',
     }).catch((e) => e);
     expect(String(error?.message ?? '')).not.toMatch(/embedded credentials/);
+  });
+});
+
+/**
+ * The cache path, which is the one that broke in the deployed fleet.
+ *
+ * `ensureRepo` clones on first use and fetches thereafter. Those are different
+ * code paths with different credential handling, and only the clone path was
+ * covered — so a bug that appears exclusively on the SECOND run against a repo
+ * shipped undetected. See docs/aws-verification.md F2.
+ *
+ * A `file://` remote exercises the same branch without needing a network or a
+ * private repo: `authenticated()` only rewrites https://github.com/ URLs, so
+ * the url passes through untouched and the refspec behaviour is what is tested.
+ */
+describe('ensureRepo cache path', () => {
+  it('updates remote-tracking refs on the second call, not just FETCH_HEAD', async () => {
+    const tmp = await mkdtemp(path.join(tmpdir(), 'sandcastle-fetch-'));
+    const origin = path.join(tmp, 'origin');
+    const repoRoot = path.join(tmp, 'cache');
+    const run = (args: string[], cwd: string) =>
+      promisify(execFile)('git', args, { cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+
+    await mkdir(origin, { recursive: true });
+    await run(['init', '-q', '--initial-branch=main'], origin);
+    await run(['config', 'user.email', 'test@example.com'], origin);
+    await run(['config', 'user.name', 'Test'], origin);
+    await writeFile(path.join(origin, 'a.txt'), 'one\n');
+    await run(['add', '-A'], origin);
+    await run(['commit', '-qm', 'first'], origin);
+
+    const url = `file://${origin}`;
+    const first = await ensureRepo({ repoUrl: url, repoRoot });
+    expect(first).toBe(path.join(repoRoot, repoDirName(url)));
+
+    // A commit that exists only upstream after the clone.
+    await writeFile(path.join(origin, 'a.txt'), 'two\n');
+    await run(['commit', '-qam', 'second'], origin);
+    const { stdout: upstream } = await run(['rev-parse', 'HEAD'], origin);
+
+    // Second call takes the fetch path.
+    await ensureRepo({ repoUrl: url, repoRoot });
+
+    const { stdout: tracked } = await run(['rev-parse', 'refs/remotes/origin/main'], first);
+    expect(tracked.trim()).toBe(upstream.trim());
+
+    await rm(tmp, { recursive: true, force: true });
   });
 });
 

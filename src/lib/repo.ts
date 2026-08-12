@@ -57,7 +57,27 @@ export async function ensureRepo(options: EnsureRepoOptions): Promise<string> {
     onProgress?.('fetching');
     // Refresh so a new branch is cut from current upstream, but never touch
     // the working tree: sandcastle's worktrees hang off this checkout.
-    await exec('git', ['-C', target, 'fetch', '--all', '--prune', '--quiet']);
+    //
+    // Credentials must be supplied here exactly as they are for the clone.
+    // `origin` deliberately holds the CLEAN url (see below), so a bare
+    // `git fetch` has nothing to authenticate with: against a private repo it
+    // fails with "could not read Username for 'https://github.com'". A
+    // developer machine hides this behind a credential helper in the user's
+    // keychain; a worker has none, so only the SECOND run against a given repo
+    // on a given worker fails -- the first one takes the clone path.
+    //
+    // The refspec is not optional. `git fetch <url>` writes FETCH_HEAD only,
+    // and it is refs/remotes/origin/* that a new branch gets cut from.
+    await exec(
+      'git',
+      [
+        '-C', target,
+        'fetch', '--prune', '--quiet',
+        authenticated(repoUrl),
+        '+refs/heads/*:refs/remotes/origin/*',
+      ],
+      { env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
+    );
     return target;
   }
 
