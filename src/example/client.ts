@@ -1,0 +1,84 @@
+/**
+ * Starts a workflow.
+ *
+ *   npm run start                                    ping (connectivity)
+ *   npm run start -- --smoke <repo> [--pause 60]     sandbox path + recovery drill
+ *   npm run start -- --issue 1 --repo <repo> \
+ *                    --title "sum() subtracts"       the reference pipeline
+ */
+import { connectClient, loadTemporalConfig } from '#lib/connection';
+
+const args = process.argv.slice(2);
+const flag = (name: string): string | undefined => {
+  const i = args.indexOf(`--${name}`);
+  return i >= 0 ? args[i + 1] : undefined;
+};
+const has = (name: string) => args.includes(`--${name}`);
+
+const config = loadTemporalConfig();
+const client = await connectClient(config);
+
+const kind = has('issue') ? 'issue' : has('smoke') ? 'smoke' : 'ping';
+const workflowId = `${kind}-${Date.now()}`;
+
+let handle;
+if (kind === 'issue') {
+  const repoUrl = flag('repo');
+  const issueNumber = Number(flag('issue'));
+  const issueTitle = flag('title') ?? `Issue ${issueNumber}`;
+  if (!repoUrl) throw new Error('Usage: npm run start -- --issue <n> --repo <path> [--title "..."]');
+
+  handle = await client.workflow.start('issueToPr', {
+    args: [
+      {
+        repoUrl,
+        issueNumber,
+        issueTitle,
+        issueBody: flag('body'),
+        testCommand: flag('test-command'),
+        approvalTimeout: flag('approval-timeout'),
+      },
+    ],
+    taskQueue: config.taskQueue,
+    workflowId,
+  });
+} else if (kind === 'smoke') {
+  const repoUrl = flag('smoke');
+  if (!repoUrl) throw new Error('Usage: npm run start -- --smoke <repo-url-or-path>');
+
+  handle = await client.workflow.start('sandboxSmoke', {
+    args: [
+      {
+        repoUrl,
+        branch: `agent/${workflowId}`,
+        pauseSeconds: has('pause') ? Number(flag('pause') ?? 60) : undefined,
+      },
+    ],
+    taskQueue: config.taskQueue,
+    workflowId,
+  });
+} else {
+  handle = await client.workflow.start('ping', {
+    args: ['hello'],
+    taskQueue: config.taskQueue,
+    workflowId,
+  });
+}
+
+console.log(`started : ${workflowId}`);
+console.log(`watch   : https://cloud.temporal.io/namespaces/${config.namespace}/workflows/${workflowId}`);
+if (kind === 'issue') {
+  console.log(`approve : npm run approve -- --workflow-id ${workflowId}`);
+  console.log(`status  : npm run approve -- --workflow-id ${workflowId} --status`);
+}
+console.log('');
+
+try {
+  const result = await handle.result();
+  console.log(typeof result === 'string' ? result : JSON.stringify(result, null, 2));
+} catch (error) {
+  console.error(`\nworkflow failed: ${(error as Error).message}`);
+  process.exitCode = 1;
+} finally {
+  await client.connection.close();
+}

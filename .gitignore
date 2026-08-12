@@ -1,0 +1,25 @@
+# Secrets — see README "Credential handling".
+# The negation MUST stay below the wildcard or .env.example gets swallowed.
+.env
+.env.*
+!.env.example
+
+# Sandcastle working state: worktrees and agent logs live on the worker's disk
+# (invariant 3 — full logs never enter Temporal payloads).
+.sandcastle/
+worktrees/
+logs/
+
+# Build + deps
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Temporal
+.temporal/
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

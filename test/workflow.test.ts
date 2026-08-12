@@ -1,0 +1,244 @@
+/**
+ * Workflow logic — no Docker, no Cloud, no real agent.
+ *
+ * `TestWorkflowEnvironment` runs a local time-skipping test server, so the
+ * 7-day approval gate is exercised in milliseconds. Activities are mocked,
+ * which is the point: the workflow's decisions (retry, gate, recover) are what
+ * we want under test, not sandcastle.
+ *
+ * One subtlety worth knowing before reading the mocks: `withWorkspace` pins
+ * follow-up activities to the queue that `provisionWorkspace` RETURNS. The
+ * mock therefore has to return the queue the test worker is actually listening
+ * on, or the pinned calls go nowhere and the test hangs.
+ */
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { TestWorkflowEnvironment } from '@temporalio/testing';
+import { Worker } from '@temporalio/worker';
+import { ApplicationFailure } from '@temporalio/common';
+import { WorkflowFailedError } from '@temporalio/client';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { approveSignal, statusQuery } from '../src/example/workflows.js';
+import type { Activities } from '#lib/activities';
+import type { ProvisionWorkspaceInput } from '#lib/types';
+
+const workflowsPath = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../src/example/workflows.ts',
+);
+
+const TASK_QUEUE = 'test';
+
+let env: TestWorkflowEnvironment;
+
+beforeAll(async () => {
+  env = await TestWorkflowEnvironment.createTimeSkipping();
+}, 120_000);
+
+afterAll(async () => {
+  await env?.teardown();
+});
+
+interface MockOptions {
+  /** Exit codes returned by successive `execInSandbox` calls. */
+  testExitCodes?: number[];
+  /** Fail this many provision attempts with SandboxLostError first. */
+  loseSandboxOnce?: boolean;
+  onPublish?: () => void;
+}
+
+function mockActivities(options: MockOptions = {}): Activities {
+  const exitCodes = [...(options.testExitCodes ?? [0])];
+  let provisions = 0;
+  let execs = 0;
+
+  return {
+    async ping(label: string) {
+      return `${label} (mock)`;
+    },
+    async provisionWorkspace(input: ProvisionWorkspaceInput) {
+      provisions++;
+      // Must be the queue the test Worker polls, or pinned calls hang.
+      return { workspaceId: `ws-${provisions}`, taskQueue: TASK_QUEUE, branch: input.branch };
+    },
+    async teardownWorkspace() {},
+    async execInSandbox() {
+      // Simulate the holding worker dying part-way through the first workspace.
+      if (options.loseSandboxOnce && provisions === 1) {
+        throw ApplicationFailure.create({
+          type: 'SandboxLostError',
+          message: 'worker gone',
+          nonRetryable: true,
+        });
+      }
+      const exitCode = exitCodes[execs++] ?? exitCodes.at(-1) ?? 0;
+      return { exitCode, tail: exitCode === 0 ? 'ok' : 'AssertionError: expected 5', logPath: '/tmp/x.log' };
+    },
+    async runAgent() {
+      return {
+        commitShas: ['abc1234'],
+        sessionId: 'session-1',
+        logPath: '/tmp/agent.log',
+        output: { summary: 'fixed', filesChanged: ['sum.js'], testsPass: true },
+      };
+    },
+    async publishBranch() {
+      options.onPublish?.();
+      return {
+        branch: 'agent/x',
+        mode: 'local' as const,
+        commitShas: ['abc1234'],
+        prUrl: undefined,
+        prNumber: undefined,
+      };
+    },
+  } as unknown as Activities;
+}
+
+async function withWorker<T>(activities: Activities, body: () => Promise<T>): Promise<T> {
+  const worker = await Worker.create({
+    connection: env.nativeConnection,
+    taskQueue: TASK_QUEUE,
+    workflowsPath,
+    activities,
+  });
+  return worker.runUntil(body());
+}
+
+const baseInput = {
+  repoUrl: '/tmp/demo',
+  issueNumber: 1,
+  issueTitle: 'sum() subtracts instead of adding',
+};
+
+describe('issueToPr', () => {
+  it('publishes when tests pass first time and a reviewer approves', async () => {
+    let published = false;
+    const activities = mockActivities({ testExitCodes: [0], onPublish: () => (published = true) });
+
+    const result = await withWorker(activities, async () => {
+      const handle = await env.client.workflow.start('issueToPr', {
+        args: [baseInput],
+        taskQueue: TASK_QUEUE,
+        workflowId: `ok-${Date.now()}`,
+      });
+      await handle.signal(approveSignal, { approved: true, reviewer: 'alice' });
+      return handle.result();
+    });
+
+    expect(result.attempts).toBe(1);
+    expect(result.publish.mode).toBe('local');
+    expect(published).toBe(true);
+  }, 60_000);
+
+  it('feeds the failure back and retries, succeeding on the second attempt', async () => {
+    // First test run fails, second passes.
+    const activities = mockActivities({ testExitCodes: [1, 0] });
+
+    const result = await withWorker(activities, async () => {
+      const handle = await env.client.workflow.start('issueToPr', {
+        args: [baseInput],
+        taskQueue: TASK_QUEUE,
+        workflowId: `retry-${Date.now()}`,
+      });
+      await handle.signal(approveSignal, { approved: true });
+      return handle.result();
+    });
+
+    expect(result.attempts).toBe(2);
+  }, 60_000);
+
+  it('gives up after maxAttempts rather than looping forever', async () => {
+    const activities = mockActivities({ testExitCodes: [1, 1, 1] });
+
+    const error = await withWorker(activities, async () =>
+      env.client.workflow
+        .execute('issueToPr', {
+          args: [{ ...baseInput, maxAttempts: 3 }],
+          taskQueue: TASK_QUEUE,
+          workflowId: `giveup-${Date.now()}`,
+        })
+        .catch((e) => e),
+    );
+
+    expect(error).toBeInstanceOf(WorkflowFailedError);
+    expect(String(error.cause?.message)).toMatch(/still failing after 3 attempts/i);
+  }, 60_000);
+
+  it('never publishes when the reviewer rejects', async () => {
+    let published = false;
+    const activities = mockActivities({ onPublish: () => (published = true) });
+
+    const error = await withWorker(activities, async () => {
+      const handle = await env.client.workflow.start('issueToPr', {
+        args: [baseInput],
+        taskQueue: TASK_QUEUE,
+        workflowId: `reject-${Date.now()}`,
+      });
+      await handle.signal(approveSignal, { approved: false, reviewer: 'bob' });
+      return handle.result().catch((e) => e);
+    });
+
+    expect(String(error.cause?.message)).toMatch(/rejected by bob/i);
+    expect(published).toBe(false);
+  }, 60_000);
+
+  it('times out the approval gate — 7 days skipped in milliseconds', async () => {
+    // The whole reason for a time-skipping environment: this assertion would
+    // otherwise take a week.
+    const activities = mockActivities();
+
+    const error = await withWorker(activities, async () =>
+      env.client.workflow
+        .execute('issueToPr', {
+          args: [{ ...baseInput, approvalTimeout: '7 days' }],
+          taskQueue: TASK_QUEUE,
+          workflowId: `timeout-${Date.now()}`,
+        })
+        .catch((e) => e),
+    );
+
+    expect(String(error.cause?.message)).toMatch(/no reviewer responded/i);
+  }, 60_000);
+
+  it('re-provisions on a new worker when the holding worker dies', async () => {
+    // The recovery path proven live in phase 2, pinned down as a fast test.
+    const activities = mockActivities({ loseSandboxOnce: true, testExitCodes: [0] });
+
+    const result = await withWorker(activities, async () => {
+      const handle = await env.client.workflow.start('issueToPr', {
+        args: [baseInput],
+        taskQueue: TASK_QUEUE,
+        workflowId: `recover-${Date.now()}`,
+      });
+      await handle.signal(approveSignal, { approved: true });
+      return handle.result();
+    });
+
+    expect(result.branch).toContain('agent/issue-1');
+  }, 60_000);
+
+  it('exposes live progress via the status query', async () => {
+    const activities = mockActivities({ testExitCodes: [0] });
+
+    await withWorker(activities, async () => {
+      const handle = await env.client.workflow.start('issueToPr', {
+        args: [baseInput],
+        taskQueue: TASK_QUEUE,
+        workflowId: `status-${Date.now()}`,
+      });
+
+      // Queries read state without appending to history, so polling here is
+      // free — unlike signals, which are permanent audit records.
+      let status = await handle.query(statusQuery);
+      while (status.stage !== 'awaiting-approval') {
+        status = await handle.query(statusQuery);
+      }
+      expect(status.testsPassing).toBe(true);
+      expect(status.report?.summary).toBe('fixed');
+
+      await handle.signal(approveSignal, { approved: true });
+      await handle.result();
+    });
+  }, 60_000);
+});

@@ -1,0 +1,58 @@
+# Sandbox image for coding agents.
+#
+# Sandcastle bind-mounts a host git worktree into this container, so the agent
+# writes straight to the host filesystem — no sync step. That makes UID/GID
+# alignment matter: files created inside must be owned by the host user, or the
+# host cannot commit them. AGENT_UID/AGENT_GID are passed by
+# `sandcastle docker build-image` on Linux/macOS.
+FROM node:22-bookworm-slim
+
+ARG AGENT_UID=1000
+ARG AGENT_GID=1000
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git curl ca-certificates jq ripgrep less procps openssh-client \
+    && rm -rf /var/lib/apt/lists/*
+
+# GitHub CLI — used by publishBranch to open the PR from inside the sandbox,
+# so the token never has to be present on the host.
+RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+      -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+      > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update && apt-get install -y --no-install-recommends gh \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN npm install -g @anthropic-ai/claude-code
+
+# Create a user at the HOST's uid/gid so bind-mounted files come out owned by
+# the host user — without that, the host cannot commit what the agent wrote.
+#
+# Both ids may already be taken in the base image, and commonly are: macOS
+# hosts report gid 20, which Debian ships as `dialout`. Reuse whatever exists
+# rather than failing the build (plain `groupadd -g 20` exits 4).
+RUN set -eu; \
+    if getent group "${AGENT_GID}" >/dev/null; then \
+      group_name="$(getent group "${AGENT_GID}" | cut -d: -f1)"; \
+    else \
+      groupadd -g "${AGENT_GID}" agent; group_name=agent; \
+    fi; \
+    if ! getent passwd "${AGENT_UID}" >/dev/null; then \
+      useradd -M -u "${AGENT_UID}" -g "${group_name}" -s /bin/bash agent; \
+    fi; \
+    mkdir -p /home/agent /workspace; \
+    chown -R "${AGENT_UID}:${AGENT_GID}" /home/agent /workspace
+
+# Numeric, because the account may be named `agent`, `node`, or nothing at all
+# depending on which ids the host uses.
+USER ${AGENT_UID}:${AGENT_GID}
+ENV HOME=/home/agent
+WORKDIR /workspace
+
+# Trust the bind-mounted worktree: it is owned by the host user, and git
+# refuses to operate on a repo owned by someone else.
+RUN git config --global --add safe.directory '*' \
+    && git config --global user.email "agent@sandcastle.local" \
+    && git config --global user.name "Sandcastle Agent"
+
+CMD ["sleep", "infinity"]
