@@ -2,23 +2,49 @@
 
 Durable, auditable, human-gated execution of coding agents in isolated sandboxes.
 
-[Sandcastle](https://github.com/mattpocock/sandcastle) solves **isolation**: it cuts a git worktree,
-bind-mounts it into a container, runs a coding agent inside, and collects the commits. It does not
-solve **durability** — if the process orchestrating `run()` dies forty minutes into an agent run,
-the run is gone, and there is no retry policy, audit trail, approval gate, or fleet visibility.
-
-Temporal solves exactly that set. Neither library covers the other's gap, and each exposes the seams
-needed to connect them. This repo is that connection.
-
-> **Why build it.** Temporal publishes a
-> [Sandbox Orchestration Harness](https://github.com/temporal-community/sandbox-orchestration-harness),
-> but it is Go-only and operates at *tool-call* granularity — the workflow dispatches individual
-> `exec` calls to Modal/E2B/Daytona. Sandcastle is TypeScript and operates at *whole-coding-agent*
-> granularity. No bridge existed.
+[Sandcastle](https://github.com/mattpocock/sandcastle) gives a coding agent a safe place to work.
+[Temporal](https://temporal.io) makes long-running work survive anything. Neither covers the other's
+gap, and each exposes exactly the seams needed to connect them. This repo is that connection.
 
 ---
 
-## What you get
+## The problem
+
+Running a coding agent unattended has two independent failure classes — and each library solves
+exactly one of them:
+
+| Unattended agent execution needs | Sandcastle | Temporal |
+|---|:---:|:---:|
+| Isolated writes (container walls around the agent) | ✅ | — |
+| Work captured as git commits | ✅ | — |
+| Survive the death of the process — or host — running it | — | ✅ |
+| Retry policy with the agent's conversation intact | — | ✅ |
+| A human approval gate that can wait for days | — | ✅ |
+| An audit record of what ran, who approved, what shipped | — | ✅ |
+| Fleet visibility across many concurrent runs | — | ✅ |
+
+Without the right column, a 40-minute agent run dies with the process that launched it. Without the
+left column, the agent is writing to your filesystem.
+
+---
+
+## Concepts
+
+Definitions as they apply *in this repo*, not in general:
+
+| Term | What it is here | Why it matters |
+|---|---|---|
+| **Sandbox** | A Docker container with a git worktree bind-mounted into it. The agent writes to real disk, but only through container walls; its work is collected as commits. | Isolation without a sync step — and the worktree is disposable because the commits are not. |
+| **Workflow** | Deterministic orchestration code (`src/lib/workflow.ts`). Replayable by Temporal at any time; never touches Docker, disk, or the network. | Replay is what makes state durable — which is why workflow code must stay deterministic (invariant 2). |
+| **Activity** | The side-effectful half: clone, run agent, exec, publish. Owns the sandcastle import. | Everything an activity returns is serialized into event history — which is why returns are references (invariant 3). |
+| **Task queue** | How work finds a worker. One shared queue (`sdlc-agents`) any worker may poll, plus one pinned queue (`sandbox-<host>-<pid>`) only its process polls. | The pinned queue routes every step of a run back to the process holding its live sandbox — TypeScript's stand-in for Go's Sessions API. |
+| **Signal / Query** | Signal = write into a running workflow (the `approve` gate). Query = read from it (the `status` line). | Approval lands in event history with reviewer and timestamp — an audit record, not a Slack message someone remembers. |
+| **Event history** | Temporal Cloud's durable record of every step, input, and result. | It is both the recovery mechanism *and* a payload surface — the one invariant 3 exists to guard. |
+| **Durability** | Workflow state outlives processes and hosts. Zero workers running means **paused, not lost**; a returning worker resumes everything. | The property the whole integration exists to add to agent runs. |
+
+---
+
+## Architecture
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
@@ -41,9 +67,35 @@ Workers run on your infra. Temporal Cloud holds orchestration state only —
 never source code. See invariant 3.
 ```
 
-`src/lib/` is the reusable core and knows nothing about issues or PRs.
-`src/example/` is one pipeline built on it. **To build a different pipeline, replace `example/` and
-leave `lib/` alone.**
+`src/lib/` is the reusable core and knows nothing about issues or PRs. `src/example/` holds two
+pipelines built on it. **To build a different pipeline, replace `example/` and leave `lib/` alone.**
+
+The two libraries meet at four seams, all verified live:
+
+| Seam | Sandcastle side | Temporal side | Verified by |
+|---|---|---|---|
+| Cancellation | `run({ signal })` | `Context.current().cancellationSignal` | cancellation drill — container reaped in ~6s |
+| Liveness | `onAgentStreamEvent` | `heartbeat()` per token | `drill:agent` — 35 heartbeats in one run |
+| Resume | `run({ resumeSession })` | `info.heartbeatDetails` | `drill:resume` — agent recalls a secret across runs |
+| Typed results | tagged block + schema | activity return value | report extracted and schema-validated |
+
+Seam mechanics and the API deltas they navigate:
+[docs/sandcastle-api-notes.md](docs/sandcastle-api-notes.md).
+
+---
+
+## Proven properties
+
+Not claims — measurements. Each row links to where it was taken:
+
+| Property | Evidence |
+|---|---|
+| **Host terminated mid-agent-run → the PR still lands** (~3m45s recovery, cold re-clone on the survivor) | [aws-verification](docs/aws-verification.md) Gate 3 |
+| **A complete run leaves < 4 KB in Temporal Cloud** — every payload decoded and scanned for source and credential shapes | `npm run audit`, [aws-verification](docs/aws-verification.md) Gate 2 |
+| **Issue → PR works from a deployed worker**: cold clone of a private repo, token from Secrets Manager, 443-only egress | [aws-verification](docs/aws-verification.md) Gate 2 |
+| **Approval is durable**: the gate holds for 7 days across restarts (exercised in ~360 ms of test time) | `test/workflow.test.ts` |
+| **The fleet needs zero inbound rules** — no SSH, no bastion; access via SSM | [aws-verification](docs/aws-verification.md), [deploy/aws/](deploy/aws/) |
+| **The core is reusable**: a second pipeline (CVE fleet remediation) was built without touching `lib/` | `src/example/cve-workflows.ts` |
 
 ---
 
@@ -59,7 +111,7 @@ cp .env.example .env          # then fill in the values
 npm run image:build           # agent sandbox image (~2 min first time)
 npm run check:connection      # gate A: both Temporal connection paths
 npm run check:bundle          # gate B: #lib/* resolves through webpack, offline
-npm test                      # 29 tests, no Docker or Cloud needed
+npm test                      # 44 tests, no Docker or Cloud needed
 npm run drill:agent -- <repo> # full agent path against real Docker, no Cloud
 npm run audit -- <id>         # prove no source/secrets reached event history
 
@@ -67,7 +119,11 @@ npm run worker                # terminal 1
 npm run start                 # terminal 2 — ping round trip
 ```
 
-Then the real thing, against any local git repo:
+---
+
+## Tour: two pipelines on one core
+
+### Issue → PR (`issueToPr`)
 
 ```bash
 npm run start -- --issue 1 --repo /path/to/repo --title "sum() subtracts instead of adding"
@@ -77,6 +133,52 @@ npm run approve -- --workflow-id <id> --status     # live progress (Query)
 npm run approve -- --workflow-id <id>              # approve      (Signal)
 npm run approve -- --workflow-id <id> --reject     # reject
 ```
+
+Agent implements → tests gate on the **exit code** of `npm test` (never the agent's self-report) →
+failure tail feeds the next attempt → human approves → `gh` opens the PR *from inside the sandbox*.
+
+### CVE remediation across a fleet (`remediateFleet`)
+
+```bash
+npm run start -- --fleet /repo/a,/repo/b,/repo/c \
+  --package lodash --fixed 4.17.21 --advisory GHSA-xxxx
+```
+
+One parent workflow fans out a child per repo (`src/example/cve-workflows.ts`, via `#lib/fanout`):
+
+| Step | Cost control |
+|---|---|
+| Deterministic pre-check reads the lockfile | Repos not affected never start an agent |
+| Agent bumps + fixes breakage | One sandbox per affected repo, bounded concurrency |
+| Manifest-only diff → auto-approve | Human attention reserved for repos needing code changes |
+
+This pipeline is the proof of the reuse claim: it was written entirely in `example/`, against the
+same `lib/`, without modifying it.
+
+---
+
+## Where this fits in an SDLC
+
+**Pipeline patterns** — the two built ones generalize:
+
+| Use case | Trigger | Shape | Status |
+|---|---|---|---|
+| Issue → PR | Ticket filed | Agent fixes · human gate · PR | **Built** — `issueToPr` |
+| CVE / advisory remediation | Scanner alert (Dependabot, Snyk) | Fan-out per repo · pre-check · auto-approve manifest-only | **Built** — `remediateFleet` |
+| Dependency bump | Schedule | Single-repo run, tests as the gate | Sketched in [docs/deployment.md](docs/deployment.md); one prompt file away |
+| Migration sweep (deprecated API, lint rule, framework) | One-off kickoff | Same fan-out as CVE, different prompt | Pattern proven; prompt to write |
+| Flaky-test / coverage backfill | CI signal | Agent per failing suite | Pattern proven; prompt to write |
+| Scheduled hygiene (docs drift, TODO sweeps) | Temporal cron schedule | Any of the above, on a timer | Temporal-native; nothing new needed |
+
+**Integration points** — how it connects to what you already run:
+
+| SDLC touchpoint | How it connects |
+|---|---|
+| Ticketing (Jira, GitHub Issues) | Any language starts a workflow — `client.start_workflow("issueToPr", …, task_queue="sdlc-agents")`. Consumers install nothing ([deployment.md](docs/deployment.md), Model B). |
+| Security scanning | The alert payload becomes `remediateFleet` input. |
+| Code review | Agent work **always** lands as a PR on a branch — existing branch protection and CI stay the enforcement point. Nothing merges without them. |
+| Change management | The approval Signal *is* the change record: reviewer, timestamp, decision, in event history. |
+| Compliance / audit | `npm run audit -- <id>` proves what left the network for any run. |
 
 ---
 
@@ -104,10 +206,8 @@ time. `npm run check:bundle` prints the bundle contents — `src/lib/workflow.ts
 
 Everything crossing the workflow/activity boundary is serialized into Temporal Cloud's event
 history. Agent stdout, diffs, and test output are exactly the proprietary content that must not
-leave your network — and Temporal caps payloads at ~2 MB regardless.
-
-So activities return `{ branch, commitShas, exitCode, logPath, summary }`. Full transcripts stay on
-the worker's disk. Enforced, not merely intended:
+leave your network. So activities return `{ branch, commitShas, exitCode, logPath, summary }`, and
+full transcripts stay on the worker's disk. Enforced, not merely intended:
 
 | Guard | Direction | Where |
 |---|---|---|
@@ -118,206 +218,52 @@ the worker's disk. Enforced, not merely intended:
 | Bounded strings/arrays in output schemas | out | `src/lib/schemas.ts` |
 | No fenced blocks or multi-line source in agent prose | out | `prose()` in `src/lib/schemas.ts` |
 
-**Inputs count too — this is easy to miss.** Workflow *arguments* are serialized into event history
-exactly like results, and every guard above except the first runs only on the way out. A real leak
-happened here: passing `https://x-access-token:<pat>@github.com/...` so cloning would authenticate
-put a GitHub PAT into Temporal Cloud. `assertPayloadSize` never saw it; the pre-commit hook never
-saw it (no file involved); only `npm run audit` caught it.
-
-The fix is that the token is never in the payload at all. The workflow carries a clean URL; the
-**worker** injects `GH_TOKEN` at clone time from its own environment, resets the stored remote to
-the clean URL, and the **container** authenticates pushes through a git credential helper reading
-the env var. The token exists in process memory and nowhere else.
-
-Verify it against a real run:
-
-```bash
-npm run audit -- <workflow-id>
-```
-
-**Read this before trusting your own audit:** Temporal base64-encodes payload `data`. Grepping the
-raw history JSON finds nothing and looks like a pass — a false negative that sails through review.
-`scripts/audit-history.ts` decodes every payload first.
+**Inputs count too.** Workflow *arguments* land in history exactly like results, and every guard
+above except the first runs only on the way out. A real leak happened here: a credentialed clone URL
+put a GitHub PAT into Temporal Cloud. The fix is that the token is never in a payload at all — the
+workflow carries a clean URL and the **worker** injects `GH_TOKEN` from its own environment at
+clone/fetch time. Verify any run with `npm run audit -- <workflow-id>` — it decodes every payload
+first (base64 makes a raw grep a false pass; see `scripts/audit-history.ts`).
 
 ### The limit of invariant 3
 
-The guards above govern what the **plumbing** carries. They cannot govern what a model writes into a
-free-text field.
-
-A real run produced this in event history: *"Changed `a - b` to `a + b` in sum.js."* No file
-contents, no diff — but source fragments nonetheless, because the agent quoted the code while
-describing its change. On a proprietary codebase that could as easily be an algorithm.
-
-The response is a shape constraint, not just a length one: `prose()` rejects fenced blocks and
-multi-line source, and the prompt tells the agent the block is "stored in a permanent audit log
-outside this network — treat it as published." Short inline quotes are still permitted, because they
-are genuinely useful to the human reading the summary months later.
+The guards govern what the plumbing carries, not what a model writes into a free-text field. A real
+run produced *"Changed `a - b` to `a + b` in sum.js"* in a summary — no diff, but a source fragment
+nonetheless. `prose()` rejects fenced blocks and multi-line source, and the prompt tells the agent
+its report is "stored in a permanent audit log outside this network — treat it as published."
 
 **Residual risk, stated plainly:** an agent can still put a short code fragment in prose. If your
-threat model forbids that outright, drop `summary` from the payload entirely and keep it in the run
-log — the workflow does not branch on it.
+threat model forbids that, drop `summary` from the payload and keep it in the run log — the workflow
+does not branch on it.
 
 ---
 
-## The four seams
+## Worker affinity and failure modes
 
-The substance of `lib/`, and why these two libraries compose cleanly.
-
-| # | Seam | Sandcastle | Temporal | Verified |
-|---|---|---|---|---|
-| 1 | Cancellation | `run({ signal })` | `Context.current().cancellationSignal` | cancelled live; container reaped in ~6s |
-| 2 | Liveness | `logging.onAgentStreamEvent` | `Context.current().heartbeat()` | 35 heartbeats in one agent run |
-| 3 | Resume | `run({ resumeSession })` | `info.heartbeatDetails` | agent recalled a secret across runs |
-| 4 | Typed results | `Output.object({ tag, schema })` | activity return value | report extracted + schema-validated |
-
-**Seam 1** is a straight pass-through: both sides speak `AbortSignal`, so cancelling a workflow
-kills the agent process and its hooks with no glue code.
-
-**Seam 2** heartbeats per token. The SDK throttles to 80% of `heartbeatTimeout`, so calling at token
-frequency is safe. A hung agent fails in minutes instead of holding a slot until `startToClose`.
-
-**Seam 3 is the interesting one.** The heartbeat payload carries the agent's `sessionId`. On retry,
-`info.heartbeatDetails` returns it and we pass it to `resumeSession` — so **the agent continues its
-conversation instead of restarting from the prompt.**
-
-Recovery is layered, and it is worth being precise about which layer applies:
-
-| Situation | Mechanism | What survives |
-|---|---|---|
-| Activity retried, worker still alive | `resumeSession` | Conversation **and** commits |
-| Worker died, re-provisioned elsewhere | git branch (invariant 1) | Commits only; conversation restarts |
-
-Sandcastle requires the session JSONL to be present *on the host*, so cross-host resume is not
-possible. Worker affinity is what keeps the cheap case the common one.
-
-**Proving resume actually resumes** is harder than it looks: a resumed session that silently starts
-fresh succeeds in every observable way except the one that matters. So the drill uses a secret:
-
-```bash
-npm run drill:resume -- /path/to/repo
-```
-
-Run 1 tells the agent a random six-digit number. Run 2 resumes that session — via
-`heartbeatDetails`, exactly as a retry would — and asks what the number was. Its prompt does not
-contain the number, so recalling it is only possible if the conversation continued.
+A `Sandbox` is a running container plus a worktree on *one host's* disk. It cannot be serialized, so
+every activity touching it must land on the process that created it:
 
 ```
-secret : 923692
-run 1  → sessionId: e82aba99-9780-43ec-826d-572c6bd06baa
-run 2  → [runAgent] attempt 2: resuming session e82aba99-…
-         recalled: "The number was 923692"
-DRILL PASSED — the conversation genuinely continued across runs.
+client ──start──> [ shared queue: sdlc-agents ]        any worker
+                        │
+                        ▼
+                 provisionWorkspace ──returns──> "sandbox-<host>-<pid>"
+                        │
+                        ▼
+                 [ pinned queue ]                      ONLY that process
+                   runAgent · exec · publish · teardown
 ```
 
-**Seam 4** needed a workaround: `Output.object()` exists only on top-level `run()`, not on
-`sandbox.run()` — and we need the long-lived `Sandbox` for affinity and for `exec`. So
-`src/lib/output.ts` parses the tagged block from stdout and validates with the same schema. See
-[docs/sandcastle-api-notes.md](docs/sandcastle-api-notes.md).
+Two details carry the design:
 
----
-
-## Worker affinity
-
-A `Sandbox` wraps a running container plus a worktree on *one host's* disk. It cannot be serialized,
-and no other worker can act on it — so every activity touching a workspace must be routed back to
-the process that created it.
-
-Go's SDK has a Sessions API for this. **TypeScript does not**, so `lib/affinity.ts` implements the
-documented equivalent: each process runs **two** Workers.
-
-```
-shared queue  "sdlc-agents"              any worker — workflows + provisionWorkspace
-unique queue  "sandbox-<host>-<pid>"     only this process — everything else
-```
-
-`provisionWorkspace` returns its own unique queue; the workflow pins the rest to it.
-
-**The detail that makes it work:** every pinned activity sets `scheduleToStartTimeout: '60s'`.
-Without it, a dead worker's queue has no poller and the activity sits in *Scheduled* forever —
-`startToCloseTimeout` only starts counting once a task is picked up. The timeout converts worker
-death into a fast, recoverable failure.
-
-**The detail that makes it correct:** a dead worker produces a `TimeoutFailure` with
-`SCHEDULE_TO_START`, **not** an `ApplicationFailure`. `withWorkspace()` walks the cause chain for
-both shapes; checking only for the latter makes the recovery path dead code in the exact scenario it
-exists for.
-
----
-
-## Agent drill — verify the seams without Temporal
-
-`MockActivityEnvironment` gives a real `Context.current()` (heartbeat, cancellationSignal,
-`heartbeatDetails`) while running the **actual** activity code against real Docker and a real agent.
-So the whole agent path can be verified even when the Temporal server is unreachable — useful when
-you are behind a firewall, offline, or diagnosing whether a failure is yours or the network's.
-
-```bash
-npm run drill:agent -- /path/to/repo-with-a-failing-test
-```
-
-Sample run against the demo fixture (a `sum()` that subtracts):
-
-```
-[2/5] running tests BEFORE the agent…   exit 1 — failed as expected
-[3/5] running the agent…                done in 18s
-      commits   : afe5362…
-      sessionId : 8d3ca07b-…
-      signal    : <promise>COMPLETE</promise>
-      report    : { "summary": "Changed `a - b` to `a + b` in sum.js…",
-                    "filesChanged": ["sum.js"], "testsPass": true }
-[4/5] running tests AFTER the agent…    exit 0 — PASSED
-[5/5] seam verification
-      seam 2 (liveness) : 35 heartbeats emitted
-      seam 3 (resume)   : sessionId captured
-      seam 4 (typed)    : report extracted + validated
-      invariant 1       : 1 commit(s) on agent/drill-…
-      invariant 3       : result payload 463 bytes (limit 65536)
-```
-
-That last line is the invariant-3 argument in miniature: the agent produced a full transcript and a
-diff, and what crossed the boundary was 463 bytes of references.
-
-## Recovery drill
-
-The demo worth showing. Prove that killing a worker mid-run does not lose the work.
-
-```bash
-npm run worker                                       # note the pid
-npm run start -- --smoke /path/to/repo --pause 90    # provisions, then waits
-
-kill -9 <worker-pid>                                 # hard kill; no cleanup runs
-npm run worker                                       # restart — new pid, new queue
-```
-
-Expected: after the 60 s `scheduleToStart` timeout the workflow re-provisions the **same branch** on
-the new worker and completes. The result reports the new `taskQueue`. The commits are still there.
-
-The restarted worker also prints `[worker] reaped N orphaned container(s)` — see below.
-
-## Cancellation drill
-
-Prove that cancelling a workflow kills the agent rather than orphaning it.
-
-```bash
-npm run start -- --issue 1 --repo /path/to/repo --title "…"      # wait for stage=implementing
-temporal workflow cancel --workflow-id <id> --address … --namespace … --api-key …
-```
-
-Expected: the container disappears within a few seconds and the worker logs `[teardown]`. That
-teardown running *at all* during a cancellation is `CancellationScope.nonCancellable` doing its job
-— without it, cancellation propagates into the cleanup activity and the container leaks.
-
-Note the worker also logs `preserved worktree at …` when the agent had uncommitted changes. That is
-intentional: a cancelled run leaves its work on disk to inspect. Those worktrees are yours to clean
-up (`git worktree prune`).
-
----
-
-## Failure modes
+| Detail | Why it matters |
+|---|---|
+| Every pinned activity sets `scheduleToStartTimeout: '60s'` | A dead worker's queue has no poller; without this, activities sit in *Scheduled* forever — `startToCloseTimeout` only counts after pickup. |
+| Worker death surfaces as `TimeoutFailure`, **not** `ApplicationFailure` | `withWorkspace()` walks the cause chain for both; checking only the latter makes recovery dead code in the exact case it exists for. |
 
 | Failure | Handling |
 |---|---|
-| Worker dies holding the sandbox | `scheduleToStartTimeout` → `TimeoutFailure` → re-provision from the branch |
+| Worker dies holding the sandbox | `heartbeatTimeout` (2 min) detects it, then the retry hits `scheduleToStartTimeout` → re-provision from the branch. **Measured end to end: ~3m45s** — the heartbeat is the dominant term, not the 60s |
 | Worker answers but lost the workspace | `SandboxLostError` → same recovery path |
 | Agent hangs | `heartbeatTimeout` → retry resumes via `sessionId` |
 | Agent idles | Sandcastle's `AgentIdleTimeoutError` (600 s), worktree preserved, retryable |
@@ -329,23 +275,30 @@ up (`git worktree prune`).
 | Containers orphaned by a **crash** | Disk ownership by pid; the next worker reaps them at startup |
 | Payload too large | 64 KB assertion fails loudly in development |
 
-### Why crash-orphans need their own mechanism
+**Why crash-orphans need their own mechanism:** the in-process registry dies with a SIGKILLed
+worker, and reaping by container age would kill a live sibling's containers. So `lib/reaper.ts`
+records ownership on disk keyed by pid; a starting worker reaps only containers whose owner is
+demonstrably gone (`process.kill(pid, 0)`).
 
-`registry.startReaper()` only sweeps workspaces in **its own process Map**. When a worker is
-SIGKILLed, that Map dies with it and its container runs forever — nothing alive knows it exists.
-Reaping by container age would be unsafe: on a host running two workers, the younger would kill the
-elder's live containers.
+---
 
-So `lib/reaper.ts` records ownership on disk keyed by pid, and a starting worker reaps only
-containers whose owning process is **demonstrably gone** (`process.kill(pid, 0)`). Crash-safe and
-sibling-safe.
+## Drills
+
+Each proves one property against real infrastructure. The scripts narrate themselves.
+
+| Drill | Command | Proves |
+|---|---|---|
+| Agent path, no Cloud | `npm run drill:agent -- <repo>` | The whole activity path (heartbeats, session capture, typed report, payload bound) against real Docker via `MockActivityEnvironment` — works offline |
+| Resume really resumes | `npm run drill:resume -- <repo>` | Run 2 recalls a secret number told only to run 1 — the conversation continued via `heartbeatDetails`, not restarted |
+| Worker loss | `kill -9` the worker mid-run, restart it | Workflow re-provisions the same branch on the new worker; commits survive; orphaned containers reaped at startup |
+| Cancellation | `temporal workflow cancel` mid-run | Container gone in seconds; teardown runs under `CancellationScope.nonCancellable`; dirty worktrees preserved for inspection |
+| Instance loss (cloud) | [demo/RUNBOOK.md](demo/RUNBOOK.md) segment 5 | Hard-terminate the EC2 host mid-run → PR still lands |
 
 ---
 
 ## Using `lib/` in your own pipeline
 
-`src/lib/` has no knowledge of issues or PRs. To build something else, write your own workflow and
-keep the core:
+`src/lib/` has no knowledge of issues or PRs. Write your own workflow and keep the core:
 
 ```ts
 import { withWorkspace } from '#lib/workflow';
@@ -364,98 +317,95 @@ export async function myPipeline(input: MyInput) {
 ```
 
 `withWorkspace` handles provisioning, queue pinning, non-cancellable teardown, and one
-re-provisioning attempt on worker loss.
+re-provisioning attempt on worker loss. The worked in-repo example is
+`src/example/cve-workflows.ts` — a whole second pipeline, including fan-out, that never touches
+`lib/`.
 
 Two rules when extending:
 
-- **Register output schemas by name in `lib/schemas.ts`.** A Zod schema is a live object and cannot
-  be serialized into a Temporal payload, so workflows pass a name, not a schema.
-- **Keep schemas reference-shaped and bounded.** Whatever they validate becomes an activity result
-  and lands in event history.
+| Rule | Reason |
+|---|---|
+| Register output schemas **by name** in `lib/schemas.ts` | A Zod schema is a live object; workflows can only pass serializable names |
+| Keep schemas reference-shaped and bounded | Whatever they validate becomes an activity result and lands in event history |
 
-### Imports
+**Imports:** the example consumes the core through `#lib/*` subpath imports, exactly as an external
+consumer would. Three resolvers must agree on the alias — `tsc`, tsx/vitest, and Temporal's webpack —
+and Node's `imports` field is the one mechanism all three understand natively. If it misbehaves,
+`scripts/check-bundle.ts` prints the exact `webpackConfigHook` fallback.
 
-The example consumes the core through `#lib/*` subpath imports, exactly as an external consumer
-would — not relative paths. That makes the boundary lintable, proves the core is usable from
-outside, and reduces later extraction to a find-and-replace (`#lib/` → `@org/sandcastle-temporal/`).
-
-Three resolvers must agree on the alias: `tsc`, tsx/vitest at runtime, and **Temporal's webpack**
-(`workflowsPath` compiles the workflow entry point and its imports). Node's `imports` field is the
-one mechanism all three understand natively. If it ever misbehaves, the fallback is
-`bundlerOptions.webpackConfigHook` setting `resolve.alias` — `scripts/check-bundle.ts` prints the
-exact snippet on failure.
+At scale, the unit of reuse is a **task queue**, not a package — other teams start workflows against
+your fleet from any language, installing nothing. See [docs/deployment.md](docs/deployment.md),
+Model B.
 
 ---
 
-## Credential handling
+## Deployment, verification, demo
 
-Three secrets are needed: `TEMPORAL_API_KEY`, `ANTHROPIC_API_KEY`, `GH_TOKEN`.
+The whole system has been deployed to AWS and verified there — not just on a laptop:
 
-- They live in a gitignored `.env` and nowhere else. `.env.example` holds placeholders only.
-- They reach the agent as container env vars via `docker({ env })`. `gh` runs **inside** the
-  sandbox, so `GH_TOKEN` never needs to exist on the host.
-- They are never written into prompts, never returned from activities, and therefore never enter a
-  Temporal payload.
-- `npm install` installs a pre-commit guard that blocks committing env files **and** scans staged
-  content for `sk-ant-`, `github_pat_`, `ghp_`, JWT, and AWS key shapes. `.gitignore` alone is not a
-  control — it does not stop `git add -f`, and it does nothing about a key pasted into source.
+| What | Where |
+|---|---|
+| Who runs what, stateful-worker constraints, must/should/consider before production | [docs/deployment.md](docs/deployment.md) |
+| The 4 verification gates and 5 findings (F1 egress vs apt · F2 private-repo fetch auth · F3 holder visibility · F4 drain · F5 template self-clobber) | [docs/aws-verification.md](docs/aws-verification.md) |
+| Provision / teardown scripts: ECR image by digest, Secrets Manager, zero-inbound SG, SSM access | [deploy/aws/](deploy/aws/) |
+| A five-segment, fully rehearsed live demo with narration | [demo/RUNBOOK.md](demo/RUNBOOK.md) |
 
-A production deployment needs a real secret broker (Vault, AWS Secrets Manager). Out of scope here,
-deliberately.
+Two of the five findings were real bugs invisible on a developer machine. Deploying *was* the test.
+
+---
+
+## Security
+
+| Control | Mechanism |
+|---|---|
+| Three secrets (`TEMPORAL_API_KEY`, `ANTHROPIC_API_KEY`, `GH_TOKEN`) | Gitignored `.env` locally; AWS Secrets Manager when deployed. Reach the agent only as container env vars — never prompts, never payloads. |
+| `GH_TOKEN` never on the host | `gh` runs **inside** the sandbox; git authenticates via a credential helper reading the container env |
+| Commit-time guard | Pre-commit hook blocks env files and scans staged content for key shapes (`sk-ant-`, `ghp_`, JWT, AWS) — `.gitignore` alone does not stop `git add -f` |
+
+The full security review — payload surfaces, approver identity, prompt injection under
+`bypassPermissions`, and the question "where does the source code actually go?" — is
+[docs/enterprise.md](docs/enterprise.md).
 
 ---
 
 ## Testing
 
-```bash
-npm test
-```
+`npm test` — 44 tests, no Docker and no Cloud credentials required.
 
-29 tests, no Docker and no Cloud credentials required.
+| File | Covers |
+|---|---|
+| `test/workflow.test.ts` | Retry loop, give-up bound, approve/reject, worker-loss recovery, status query, the 7-day gate in ~360 ms |
+| `test/invariants.test.ts` | Payload guards, error classification, heartbeat checkpoint round-trip |
+| `test/output.test.ts` | Tag extraction, fence unwrapping, last-block-wins, error shapes |
+| `test/repo.test.ts` | Credential guard on inputs; the clone-vs-fetch cache path (regression for finding F2) |
+| `test/fanout.test.ts` | Bounded-concurrency fan-out for the fleet pipeline |
 
-- **`test/workflow.test.ts`** — `TestWorkflowEnvironment` with mocked activities and time skipping.
-  Covers the retry loop, the give-up bound, approve/reject, worker-loss recovery, the status query,
-  and the **7-day approval gate exercised in ~360 ms**.
-- **`test/invariants.test.ts`** — payload guards, error classification, heartbeat checkpoint
-  round-trip.
-- **`test/output.test.ts`** — tag extraction, fence unwrapping, last-block-wins, error shapes.
-
-Note the mock detail: `provisionWorkspace` must return the queue the test Worker polls, or pinned
-activities go nowhere and the test hangs. That is affinity behaving correctly.
-
----
-
-## From POC to a shared service
-
-The natural unit of reuse in Temporal is not a package — it is a **task queue**. A worker polling
-`sdlc-agents` *is* the shareable artifact: other teams start workflows against it from any Temporal
-client, in any language, installing nothing.
-
-To go that way:
-
-1. **Deploy the worker fleet** with a real secret broker and pinned image digests.
-2. **Publish the contract** — workflow name, input schema, signals, queries.
-3. **Expose via Nexus** for cross-namespace access without sharing a namespace or a codebase.
-4. **Harden before others call it**: per-caller concurrency limits, repo allow-listing, an egress
-   policy for the container, and a retention period matching your audit requirements.
-
-One hardened sandbox fleet with one audit trail beats N teams each running containers with their own
-`ANTHROPIC_API_KEY`.
+One mock trap worth knowing: `provisionWorkspace` must return the queue the test Worker polls, or
+pinned activities go nowhere and the test hangs. That is affinity behaving correctly.
 
 ---
 
 ## Known limitations
 
-- **Sandcastle is pre-1.0** and its API is still moving. The version is pinned exactly (`0.12.0`).
-  Deltas verified against the installed types are in
-  [docs/sandcastle-api-notes.md](docs/sandcastle-api-notes.md) — re-verify when bumping.
-- **Cross-host resume is impossible** — session JSONL is host-local. Commits still survive.
-- **One clone per repo per worker.** Fine for a POC; a large monorepo across many workers wants a
-  shared cache or a bare mirror.
-- **Container-in-container.** If workers are themselves containerised they need a mounted Docker
-  socket or rootless Podman. The demo runs workers on the host.
-- **`gh` PR creation is untested against a real GitHub remote.** The demo fixture is a local repo
-  with no `origin`, so `publishBranch` takes its `local` path — where the commits are already in the
-  parent repo, because a bind-mounted worktree shares its `.git`. The GitHub path (push → `gh pr
-  create`) is written but has not been exercised end to end.
-- **Agent prose can contain short code fragments.** See "The limit of invariant 3" above.
+| Limitation | Consequence | More |
+|---|---|---|
+| Sandcastle is pre-1.0, pinned to `0.12.0` | Re-verify [docs/sandcastle-api-notes.md](docs/sandcastle-api-notes.md) on any bump | |
+| Workers do not drain on SIGTERM | A planned stop discards in-flight runs. Costs **re-work, never work** — commits are on the branch, so runs re-provision and complete | [aws-verification](docs/aws-verification.md) F4: three failed fixes and the next debugging step |
+| Cross-host resume is impossible | Session JSONL is host-local; after host loss the conversation restarts. Commits survive | |
+| One clone per repo per worker | A large monorepo across many workers wants a shared cache or bare mirror | |
+| Container-in-container | Containerised workers need a mounted Docker socket or rootless Podman; the demo runs workers on the host | |
+| Agent prose can contain short code fragments | See "The limit of invariant 3" | |
+
+---
+
+## Documentation map
+
+| Document | One line |
+|---|---|
+| [docs/deployment.md](docs/deployment.md) | Who runs what; what breaks at scale; two consumption models |
+| [docs/aws-verification.md](docs/aws-verification.md) | The EC2 verification: 4 gates, 5 findings, all evidence |
+| [docs/enterprise.md](docs/enterprise.md) | Security review: gaps, ordered by what decides adoptability |
+| [docs/sandcastle-api-notes.md](docs/sandcastle-api-notes.md) | Sandcastle 0.12.0 API surface, verified against installed types |
+| [deploy/aws/](deploy/aws/) | Provision, build-image, teardown — the scripts that built the verified fleet |
+| [demo/RUNBOOK.md](demo/RUNBOOK.md) | The live demo: five segments, preflight, narration, retakes |
+| [prompts/](prompts/) | The agent prompts, including the report-schema and "treat as published" rules |
