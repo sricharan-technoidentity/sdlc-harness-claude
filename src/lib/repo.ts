@@ -40,6 +40,8 @@ export interface EnsureRepoOptions {
 export async function ensureRepo(options: EnsureRepoOptions): Promise<string> {
   const { repoUrl, repoRoot, onProgress } = options;
 
+  assertNoEmbeddedCredentials(repoUrl);
+
   // A local path is already a repo — use it in place. Cloning it would detach
   // the demo from the repo the user is actually looking at.
   if (repoUrl.startsWith('/') || repoUrl.startsWith('.')) {
@@ -60,12 +62,50 @@ export async function ensureRepo(options: EnsureRepoOptions): Promise<string> {
   }
 
   onProgress?.('cloning');
-  await exec('git', ['clone', '--quiet', repoUrl, target], {
+  await exec('git', ['clone', '--quiet', authenticated(repoUrl), target], {
     // Fail fast rather than hanging on a credential prompt: a worker has no
     // terminal, so an interactive prompt would block until the activity times out.
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
   });
+
+  // Store the CLEAN url as the remote. `git clone` would otherwise persist the
+  // credentialed one in .git/config, where it ends up bind-mounted into every
+  // container and readable by the agent.
+  await exec('git', ['-C', target, 'remote', 'set-url', 'origin', repoUrl]);
   return target;
+}
+
+/**
+ * Credentials must never appear in a repo URL, because the URL is a workflow
+ * INPUT — and inputs are serialized into event history exactly like results.
+ *
+ * This is a real leak that happened: passing
+ * `https://x-access-token:<pat>@github.com/...` to make cloning work put a
+ * GitHub PAT into Temporal Cloud. The output-side guards (`assertPayloadSize`,
+ * the `prose()` schema) never see inputs, so nothing else catches this.
+ */
+function assertNoEmbeddedCredentials(repoUrl: string): void {
+  // Matches user:pass@host in an http(s) URL. SSH `git@github.com:` is fine —
+  // that is a username, not a secret.
+  if (/^https?:\/\/[^/@]*:[^/@]*@/.test(repoUrl)) {
+    throw Object.assign(
+      new Error(
+        'repoUrl must not contain embedded credentials — it is stored in Temporal event history. ' +
+          'Pass the clean URL (https://github.com/org/repo.git); the worker supplies GH_TOKEN at clone time.',
+      ),
+      { name: 'ConfigDirError' }, // non-retryable: retrying cannot fix a bad input
+    );
+  }
+}
+
+/**
+ * Add credentials for the clone only, from the worker's own environment. The
+ * token lives in the worker process and the container env — never in a payload.
+ */
+function authenticated(repoUrl: string): string {
+  const token = process.env.GH_TOKEN?.trim();
+  if (!token || !/^https:\/\/github\.com\//.test(repoUrl)) return repoUrl;
+  return repoUrl.replace('https://github.com/', `https://x-access-token:${token}@github.com/`);
 }
 
 async function assertGitRepo(dir: string): Promise<void> {

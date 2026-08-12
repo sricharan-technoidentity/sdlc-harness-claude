@@ -55,4 +55,13 @@ RUN git config --global --add safe.directory '*' \
     && git config --global user.email "agent@sandcastle.local" \
     && git config --global user.name "Sandcastle Agent"
 
+# Authenticate git from the environment rather than from the remote URL.
+#
+# Remote URLs are stored in .git/config and, for us, originate as a workflow
+# input — so a credentialed URL would land in Temporal's event history and be
+# readable by the agent. This helper reads GH_TOKEN from the container env at
+# push time instead, so the token exists only in process memory.
+RUN git config --global credential.'https://github.com'.helper \
+      '!f() { test "$1" = get && echo "username=x-access-token" && echo "password=$GH_TOKEN"; }; f'
+
 CMD ["sleep", "infinity"]

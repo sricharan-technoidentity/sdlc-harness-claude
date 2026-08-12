@@ -48,6 +48,26 @@ what's missing is the decision and the evidence.
 
 ---
 
+## Workflow inputs are a payload surface too
+
+Worth stating separately because it caught us: **workflow arguments land in event history exactly
+like results do**, and payload guards naturally get written on the output side.
+
+Passing a repo as `https://x-access-token:<pat>@github.com/org/repo.git` — the obvious way to make
+cloning authenticate — put a GitHub PAT into Temporal Cloud. The size assertion never saw it, the
+schema never saw it, the pre-commit secret scanner never saw it because no file was involved. Only
+the history audit found it.
+
+Now guarded: `repoUrl` with embedded credentials is rejected as non-retryable, the worker injects
+the token at clone time from its own environment, the stored git remote is reset to the clean URL
+(otherwise it persists in `.git/config`, which is bind-mounted into the container and readable by
+the agent), and pushes authenticate through a credential helper reading the env var.
+
+**The general rule for anyone extending this:** treat every workflow and activity argument as
+published. Run `npm run audit -- <workflow-id>` against a real run of any new pipeline before
+trusting it — and note that a leak like this leaves history that outlives the fix, so a leaked
+credential must be rotated, not just stopped.
+
 ## Approver identity is self-asserted
 
 Today:

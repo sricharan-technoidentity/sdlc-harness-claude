@@ -109,13 +109,25 @@ leave your network — and Temporal caps payloads at ~2 MB regardless.
 So activities return `{ branch, commitShas, exitCode, logPath, summary }`. Full transcripts stay on
 the worker's disk. Enforced, not merely intended:
 
-| Guard | Where |
-|---|---|
-| 64 KB cap on any activity result | `assertPayloadSize()` |
-| 4 KB cap on command output, keeping the tail | `tail()` |
-| 1 KB cap on error detail strings | `sanitiseDetails()` |
-| Bounded strings/arrays in output schemas | `src/lib/schemas.ts` |
-| No fenced blocks or multi-line source in agent prose | `prose()` in `src/lib/schemas.ts` |
+| Guard | Direction | Where |
+|---|---|---|
+| No credentials in `repoUrl` | **in** | `assertNoEmbeddedCredentials()` in `src/lib/repo.ts` |
+| 64 KB cap on any activity result | out | `assertPayloadSize()` |
+| 4 KB cap on command output, keeping the tail | out | `tail()` |
+| 1 KB cap on error detail strings | out | `sanitiseDetails()` |
+| Bounded strings/arrays in output schemas | out | `src/lib/schemas.ts` |
+| No fenced blocks or multi-line source in agent prose | out | `prose()` in `src/lib/schemas.ts` |
+
+**Inputs count too — this is easy to miss.** Workflow *arguments* are serialized into event history
+exactly like results, and every guard above except the first runs only on the way out. A real leak
+happened here: passing `https://x-access-token:<pat>@github.com/...` so cloning would authenticate
+put a GitHub PAT into Temporal Cloud. `assertPayloadSize` never saw it; the pre-commit hook never
+saw it (no file involved); only `npm run audit` caught it.
+
+The fix is that the token is never in the payload at all. The workflow carries a clean URL; the
+**worker** injects `GH_TOKEN` at clone time from its own environment, resets the stored remote to
+the clean URL, and the **container** authenticates pushes through a git credential helper reading
+the env var. The token exists in process memory and nowhere else.
 
 Verify it against a real run:
 
