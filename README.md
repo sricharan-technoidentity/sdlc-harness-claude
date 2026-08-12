@@ -8,6 +8,22 @@ gap, and each exposes exactly the seams needed to connect them. This repo is tha
 
 ---
 
+## What this repo contains
+
+| Path | Contents |
+|---|---|
+| `src/lib/` | The reusable core: workflow orchestration, activities, worker affinity, payload guards, orphan reaping, fan-out. Knows nothing about issues or PRs. |
+| `src/example/` | Two pipelines built on the core — `issueToPr` and CVE fleet remediation — plus the CLI clients (`worker`, `start`, `approve`). |
+| `prompts/` | The agent prompts, including the report schema and "treat as published" prose rules. |
+| `docker/` | The agent sandbox image (`Dockerfile.agent`). |
+| `test/` | 44 tests; no Docker or Cloud credentials needed. |
+| `scripts/` | Drills (`drill:agent`, `drill:resume`), the event-history audit, the bundle check. |
+| `deploy/aws/` | Provision / teardown for the verified EC2 fleet: ECR image by digest, Secrets Manager, zero-inbound security group. |
+| `demo/` | A rehearsed five-segment live demo: runbook, preflight, driver scripts. |
+| `docs/` | Deployment guide, security review, AWS verification (4 gates, 5 findings), Sandcastle API notes. |
+
+---
+
 ## The problem
 
 Running a coding agent unattended has two independent failure classes — and each library solves
