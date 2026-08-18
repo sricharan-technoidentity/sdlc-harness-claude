@@ -11,10 +11,12 @@ import { ApplicationFailure, TimeoutType } from '@temporalio/common';
 import type { Activities } from '#lib/activities';
 import type {
   ExecResult,
+  IterationResult,
   ProvisionWorkspaceInput,
   PublishResult,
   RunAgentInput,
   RunAgentResult,
+  RunIterationInput,
 } from '#lib/types';
 
 /** Matches the `type` on the ApplicationFailure raised in lib/errors.ts. */
@@ -42,6 +44,41 @@ export function pinnedActivities(taskQueue: string) {
   });
 }
 
+/**
+ * `invokeAgent` gets its own proxy group for one reason: its ceiling.
+ *
+ * An agent run is the only step here measured in hours rather than minutes, and
+ * putting it in the shared pinned group would raise the ceiling for every
+ * activity — a wedged `git push` would then hold a slot for four hours instead
+ * of failing in one. Timeouts bound blast radius, so they belong as tight as
+ * each step allows.
+ *
+ * Four hours is provisional (§15 decision 8). Tightening it needs evidence from
+ * real runs about how long they actually take, and none has been captured yet.
+ * The heartbeat timeout is unchanged and is what actually detects a hang.
+ */
+export function agentActivities(taskQueue: string) {
+  return proxyActivities<Activities>({
+    taskQueue,
+    scheduleToStartTimeout: '60 seconds',
+    startToCloseTimeout: '4 hours',
+    heartbeatTimeout: '2 minutes',
+    retry: {
+      maximumAttempts: 3,
+      nonRetryableErrorTypes: [
+        SANDBOX_LOST,
+        'CwdError',
+        'ConfigDirError',
+        'PromptError',
+        // Retrying a broken MCP config, or a worker with no credentials, only
+        // buys the same answer three times.
+        'McpStartupError',
+        'AgentAuthError',
+      ],
+    },
+  });
+}
+
 /** Shared queue: any worker may serve these. How we find a live host. */
 export const sharedActivities = proxyActivities<Activities>({
   startToCloseTimeout: '15 minutes',
@@ -54,6 +91,13 @@ export interface PinnedWorkspace {
   workspaceId: string;
   branch: string;
   taskQueue: string;
+  /** One pass of the loop: B1 -> B4 today, B1 -> B7 after phase 3. */
+  runIteration(input: RunIterationInput): Promise<IterationResult>;
+  /**
+   * SUPERSEDED by runIteration. Still routed to the Sandcastle-backed activity
+   * so a workspace provisioned the old way keeps working during phases 2-3
+   * (migration doc §12 rollback posture). Removed at phase 4.
+   */
   runAgent(input: Omit<RunAgentInput, 'workspaceId'>): Promise<RunAgentResult>;
   exec(command: string): Promise<ExecResult>;
   publish(input: { title: string; body?: string }): Promise<PublishResult>;
@@ -150,11 +194,50 @@ async function runBody<T>(
   body: (workspace: PinnedWorkspace) => Promise<T>,
 ): Promise<T> {
   const pinned = pinnedActivities(handle.taskQueue);
+  const agent = agentActivities(handle.taskQueue);
 
   const workspace: PinnedWorkspace = {
     workspaceId: handle.workspaceId,
     branch: handle.branch,
     taskQueue: handle.taskQueue,
+
+    /**
+     * One pass of the loop, composed workflow-side.
+     *
+     * B1 renders the prompt and B4 runs the agent. The result is assembled here
+     * rather than returned whole by one activity, which is the point of the
+     * decomposition: each step is separately visible, timed and retried, and a
+     * failure names the step instead of the pass.
+     *
+     * B2/B3 (session resolve/restore), B5 (session capture), B6 (report
+     * extraction) and B7 (commit collection) arrive in phase 3; until then
+     * `output` and `commitShas` stay undefined and pipelines read what exists.
+     */
+    async runIteration(input: RunIterationInput) {
+      const prompt = await pinned.renderPrompt({
+        workspaceId: handle.workspaceId,
+        promptFile: input.promptFile,
+        promptArgs: input.promptArgs,
+        iteration: input.iteration,
+      });
+
+      const run = await agent.invokeAgent({
+        workspaceId: handle.workspaceId,
+        promptPath: prompt.promptPath,
+        sessionId: input.resumeSession,
+        idleTimeoutSeconds: input.idleTimeoutSeconds,
+        iteration: input.iteration,
+      });
+
+      return {
+        exitCode: run.exitCode,
+        sessionId: run.sessionId,
+        completionSignal: run.completionSignal,
+        logPath: run.logPath,
+        promptBytes: prompt.promptBytes,
+      };
+    },
+
     runAgent: (input) => pinned.runAgent({ ...input, workspaceId: handle.workspaceId }),
     exec: (command) => pinned.execInSandbox({ workspaceId: handle.workspaceId, command }),
     publish: (input) => pinned.publishBranch({ ...input, workspaceId: handle.workspaceId }),

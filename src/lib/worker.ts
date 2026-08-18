@@ -14,6 +14,8 @@ import { claudeCode, type AgentProvider, type SandboxProvider } from '@ai-hero/s
 import path from 'node:path';
 import { uniqueTaskQueue } from '#lib/affinity';
 import { createActivities } from '#lib/activities';
+import { kiro } from '#lib/runtime/agents/kiro';
+import type { AgentRunner } from '#lib/runtime/agent';
 import * as registry from '#lib/registry';
 import { reapOrphans } from '#lib/reaper';
 
@@ -79,8 +81,10 @@ export interface SandcastleWorkerOptions {
   drain?: DrainPolicy;
   /** Defaults to docker() with the image from SANDCASTLE_IMAGE. */
   sandbox?: SandboxProvider;
-  /** Defaults to claudeCode() with the model from AGENT_MODEL. */
+  /** Defaults to claudeCode() with the model from AGENT_MODEL. Legacy path only. */
   agent?: AgentProvider;
+  /** Defaults to kiro() configured from AGENT_* env. What B4 invokes. */
+  agentRunner?: AgentRunner;
   repoRoot?: string;
   logRoot?: string;
 }
@@ -90,7 +94,7 @@ export interface SandcastleWorkers {
   uniqueTaskQueue: string;
 }
 
-export async function createSandcastleWorkers(
+export async function createAgentWorkers(
   options: SandcastleWorkerOptions,
 ): Promise<SandcastleWorkers> {
   const uniqueQueue = uniqueTaskQueue();
@@ -106,6 +110,17 @@ export async function createSandcastleWorkers(
   if (reaped > 0) console.log(`[worker] reaped ${reaped} orphaned container(s) from dead workers.`);
 
   const activities = createActivities({
+    // The first-party agent (phase 2). Effort and model come from the
+    // environment so a fleet can be retuned without a redeploy.
+    agentRunner:
+      options.agentRunner ??
+      kiro({
+        effort: process.env.AGENT_EFFORT,
+        model: process.env.AGENT_MODEL,
+        // An MCP server that fails to start silently changes what the agent can
+        // do. Better to fail the run and say so.
+        requireMcpStartup: true,
+      }),
     agent:
       options.agent ??
       claudeCode(process.env.AGENT_MODEL ?? 'claude-sonnet-4-6', {
@@ -147,6 +162,20 @@ export async function createSandcastleWorkers(
       process.getuid && process.getgid
         ? { uid: process.getuid(), gid: process.getgid() }
         : undefined,
+
+    // Supply an agent binary the image does not ship. Exists because the real
+    // Kiro CLI cannot be installed without credentials, so the fleet can be
+    // exercised end-to-end against scripts/dummy-kiro.mjs. Unset in production,
+    // where the image carries the agent.
+    containerMounts: process.env.AGENT_BIN_MOUNT?.trim()
+      ? [
+          {
+            source: process.env.AGENT_BIN_MOUNT.trim(),
+            target: '/usr/local/bin/kiro-cli',
+            readOnly: true,
+          },
+        ]
+      : undefined,
   });
 
   const drain = options.drain ?? drainPolicy();
@@ -216,3 +245,9 @@ export async function createSandcastleWorkers(
     },
   };
 }
+
+/**
+ * Previous name. Kept for one release so an out-of-tree worker entry point does
+ * not break on upgrade; removed at phase 4 with the Sandcastle dependency.
+ */
+export const createSandcastleWorkers = createAgentWorkers;
