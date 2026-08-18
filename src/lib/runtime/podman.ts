@@ -1,0 +1,335 @@
+/**
+ * Container lifecycle via the Podman CLI.
+ *
+ * Replaces Sandcastle's `docker()` provider. Podman is daemonless and rootless
+ * by default, which matches this design: the worker process owns its
+ * containers, and a compromised agent container does not imply root on the
+ * host.
+ *
+ * LABELS ARE THE AUTHORITY. Sandcastle exposed no container id and accepted no
+ * labels, so the old reaper had to match containers by bind-mount source and
+ * keep pid-keyed ownership files on disk (findings 15/16). Creating the
+ * containers ourselves makes that indirection unnecessary: every container
+ * carries `sdlc.owner=<bootId>`, and a label query is the single source of
+ * truth. Names are cosmetic and are never matched on.
+ *
+ * `create` then `start`, not `run`: creating first gives us the container id
+ * before anything executes, so a start that hangs is still attributable and
+ * still reapable.
+ */
+import { execChecked, execStream, type ExecOptions, type ExecOutcome } from '#lib/runtime/exec';
+
+/** Where the worktree is mounted inside every agent container. */
+export const CONTAINER_WORKDIR = '/home/agent/workspace';
+
+/** Bounded wait for a created container to report running. */
+const START_TIMEOUT_MS = 60_000;
+const START_POLL_MS = 500;
+
+export class ContainerStartTimeoutError extends Error {
+  override readonly name = 'ContainerStartTimeoutError';
+}
+export class ImageNotFoundError extends Error {
+  override readonly name = 'ImageNotFoundError';
+}
+export class CwdError extends Error {
+  override readonly name = 'CwdError';
+}
+
+export interface ContainerLabels {
+  /** Per-boot owner id. What the reaper queries. */
+  owner: string;
+  workspace: string;
+  repo: string;
+  branch: string;
+}
+
+export interface CreateContainerOptions {
+  workspaceId: string;
+  image: string;
+  worktreePath: string;
+  /**
+   * The parent clone's `.git` directory, mounted at its own host path.
+   *
+   * A linked worktree's `.git` is a FILE containing
+   * `gitdir: <repoPath>/.git/worktrees/<id>` — an absolute HOST path. Mount only
+   * the worktree and every git command inside the container fails with
+   * "fatal: not a git repository", because the directory that pointer names is
+   * not there. Since the pointer is absolute and git resolves it verbatim, the
+   * mount has to land at the SAME path inside the container rather than
+   * somewhere tidier.
+   *
+   * Read-write, and it has to be: a commit writes objects into the parent
+   * `.git/objects` and refs under `.git/worktrees/<id>`. Without this, invariant
+   * 1 ("git is the durable store") cannot hold — the agent can edit files but
+   * cannot commit them.
+   */
+  gitDir?: string;
+  labels: ContainerLabels;
+  env?: Record<string, string | undefined>;
+  /** Host uid:gid the mount is owned by. Paired with --userns=keep-id; see below. */
+  user?: { uid: number; gid: number };
+  network?: string;
+  cpus?: string;
+}
+
+export function containerBin(): string {
+  return process.env.CONTAINER_BIN?.trim() || 'podman';
+}
+
+/**
+ * Reject worktree paths that live on a Windows filesystem.
+ *
+ * The migration plan (§3.2, §11 item 12) predicted that a `C:\...` path would
+ * fail to mount or mount the wrong thing, and asked for a fail-fast check.
+ * Phase 0 measured otherwise on Podman 5.8.3: `C:\...` paths translate fine and
+ * mount the right directory. The check is kept, for a DIFFERENT and worse
+ * reason found by the same drill (docs/phase0-findings.md 0b/0b2):
+ *
+ *   a Windows path reaches the container through WSL's drvfs, which synthesizes
+ *   permissions (everything reports 0:0 mode 0777) and refuses `chmod` from a
+ *   non-root uid. `git init` then fails with "could not set 'core.filemode'",
+ *   so the agent cannot commit — and invariant 1 says the commit IS the durable
+ *   state. It works only if the container runs as root, which throws away the
+ *   rootless isolation Podman was chosen for.
+ *
+ * So this rejects both spellings of the same mistake: a `C:\...` path and the
+ * `/mnt/<drive>/...` path it translates to. Non-retryable: a misconfigured
+ * worker should fail loudly on the first attempt, not three times.
+ */
+export function assertMountablePath(worktreePath: string): void {
+  const windowsDrive = /^[A-Za-z]:[\\/]/.test(worktreePath);
+  const wslDriveMount = /^\/mnt\/[a-z](\/|$)/.test(worktreePath);
+  if (!windowsDrive && !wslDriveMount) return;
+
+  throw new CwdError(
+    `WORKTREE_ROOT resolves to "${worktreePath}", which is on a Windows filesystem. ` +
+      `Bind-mounting it works, but drvfs does not support chmod for a non-root user, so ` +
+      `git cannot write inside the container and no commit can land. ` +
+      `Move WORKTREE_ROOT onto a Linux-native filesystem (for example /home/<user>/worktrees ` +
+      `inside the WSL2 distro) and run the worker there. See docs/phase0-findings.md.`,
+  );
+}
+
+function labelArgs(labels: ContainerLabels): string[] {
+  return [
+    '--label', `sdlc.owner=${labels.owner}`,
+    '--label', `sdlc.workspace=${labels.workspace}`,
+    '--label', `sdlc.repo=${labels.repo}`,
+    '--label', `sdlc.branch=${labels.branch}`,
+  ];
+}
+
+/**
+ * Create and start a container for a workspace.
+ *
+ * On uid/gid: `--user` alone is wrong under rootless Podman. The container's
+ * uid maps through a user namespace, so `--user 1000:1000` lands on subuid
+ * 100999 on the host, which owns nothing in the bind mount — every write is
+ * denied and the failure surfaces much later as a permission error at commit
+ * time. `--userns=keep-id` maps the invoking user through unchanged, which is
+ * what makes the mount writable. Measured in docs/phase0-findings.md 0b2.
+ */
+export async function createContainer(options: CreateContainerOptions): Promise<string> {
+  assertMountablePath(options.worktreePath);
+
+  const args = [
+    'create',
+    '--name', `sdlc-agent-${options.workspaceId}`, // Cosmetic. Labels are the authority.
+    ...labelArgs(options.labels),
+    '--volume', `${options.worktreePath}:${CONTAINER_WORKDIR}`,
+    '--workdir', CONTAINER_WORKDIR,
+  ];
+
+  if (options.gitDir) {
+    assertMountablePath(options.gitDir);
+    // Same path inside as outside — see the field comment. Not negotiable.
+    args.push('--volume', `${options.gitDir}:${options.gitDir}`);
+  }
+
+  if (options.user) {
+    args.push('--userns=keep-id', '--user', `${options.user.uid}:${options.user.gid}`);
+  }
+  if (options.network) args.push('--network', options.network);
+  if (options.cpus) args.push('--cpus', options.cpus);
+
+  // Secrets exist in the container environment and nowhere else — never in a
+  // prompt, never in an activity result, never in a Temporal payload.
+  for (const [key, value] of Object.entries(options.env ?? {})) {
+    if (value) args.push('--env', `${key}=${value}`);
+  }
+
+  args.push(options.image, 'sleep', 'infinity');
+
+  let created: ExecOutcome;
+  try {
+    created = await execChecked(containerBin(), args, { idleTimeoutMs: START_TIMEOUT_MS });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // A missing image is a deployment mistake; retrying pulls the same nothing.
+    if (/no such image|image not known|unable to find image|manifest unknown/i.test(message)) {
+      throw new ImageNotFoundError(
+        `Image "${options.image}" is not available to ${containerBin()}. Build it with npm run image:build.`,
+      );
+    }
+    throw error;
+  }
+
+  const containerId = created.tail.trim().split('\n').pop()?.trim() ?? '';
+  if (!/^[0-9a-f]{12,64}$/.test(containerId)) {
+    throw new ContainerStartTimeoutError(
+      `${containerBin()} create did not return a container id (got "${containerId.slice(0, 64)}").`,
+    );
+  }
+
+  await execChecked(containerBin(), ['start', containerId], { idleTimeoutMs: START_TIMEOUT_MS });
+  await waitUntilRunning(containerId);
+  return containerId;
+}
+
+async function waitUntilRunning(containerId: string): Promise<void> {
+  const deadline = Date.now() + START_TIMEOUT_MS;
+  for (;;) {
+    const state = await inspect(containerId);
+    if (state?.running) return;
+    if (Date.now() > deadline) {
+      throw new ContainerStartTimeoutError(
+        `Container ${containerId.slice(0, 12)} did not reach running within ${START_TIMEOUT_MS / 1000}s ` +
+          `(last state: ${state?.status ?? 'unknown'}).`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, START_POLL_MS));
+  }
+}
+
+export interface ContainerState {
+  id: string;
+  running: boolean;
+  status: string;
+}
+
+export async function inspect(containerId: string): Promise<ContainerState | undefined> {
+  const result = await execStream(
+    containerBin(),
+    ['inspect', containerId, '--format', '{{.Id}}\t{{.State.Running}}\t{{.State.Status}}'],
+    { idleTimeoutMs: 30_000 },
+  );
+  if (result.exitCode !== 0) return undefined;
+
+  const [id, running, status] = result.tail.trim().split('\n').pop()?.split('\t') ?? [];
+  if (!id) return undefined;
+  return { id, running: running === 'true', status: status ?? 'unknown' };
+}
+
+export interface ExecInContainerOptions extends Omit<ExecOptions, 'shell'> {
+  /**
+   * Run the command through `sh -c` inside the container. Off by default —
+   * argv form is preferred (findings 28/29) and is what every internal caller
+   * uses. Only callers that genuinely need pipes or redirection set this.
+   */
+  shell?: boolean;
+}
+
+/**
+ * Run a command inside a container.
+ *
+ * NO `--` separator, and this is not an oversight. `docker exec` tolerates one;
+ * podman does not — it forwards `--` to the OCI runtime as the executable name
+ * and the exec dies with "executable file `--` not found in $PATH" (measured on
+ * podman 4.9.3). Podman stops parsing its own flags at the container argument,
+ * so everything after it is already the command.
+ */
+export async function exec(
+  containerId: string,
+  command: string[] | string,
+  options: ExecInContainerOptions = {},
+): Promise<ExecOutcome> {
+  const inner = options.shell || typeof command === 'string'
+    ? ['sh', '-c', typeof command === 'string' ? command : command.join(' ')]
+    : command;
+
+  const { shell: _shell, onAbort, ...rest } = options;
+
+  return execStream(containerBin(), ['exec', containerId, ...inner], {
+    ...rest,
+    // Killing the local `podman exec` client leaves the in-container process
+    // running (risk register item 5). Signal the container itself.
+    onAbort: async () => {
+      await onAbort?.();
+      await killOnCancel(containerId);
+    },
+  });
+}
+
+/** Stop the work where it runs. Best-effort: the caller is already cancelling. */
+export async function killOnCancel(containerId: string): Promise<void> {
+  try {
+    await execStream(containerBin(), ['kill', '--signal', 'SIGKILL', containerId], {
+      idleTimeoutMs: 30_000,
+    });
+  } catch (error) {
+    console.warn(`[podman] kill ${containerId.slice(0, 12)} failed:`, error);
+  }
+}
+
+/** Idempotent. A container that is already gone is a success, not an error. */
+export async function removeContainer(containerId: string): Promise<void> {
+  const result = await execStream(containerBin(), ['rm', '-f', containerId], {
+    idleTimeoutMs: 60_000,
+  });
+  if (result.exitCode === 0) return;
+  if (/no such container|no container with name/i.test(result.tail)) return;
+  throw Object.assign(
+    new Error(`${containerBin()} rm -f ${containerId.slice(0, 12)} failed: ${result.tail.trim()}`),
+    { name: 'ExecError' },
+  );
+}
+
+export interface OwnedContainer {
+  id: string;
+  workspaceId?: string;
+  branch?: string;
+}
+
+/**
+ * Every container this owner created, running or not.
+ *
+ * This is the mechanism that replaces the on-disk ownership files: Podman's own
+ * storage already knows who owns what, so there is no second copy of the truth
+ * to go stale or be written non-atomically (findings 15/16).
+ */
+export async function listByOwner(bootId: string): Promise<OwnedContainer[]> {
+  const result = await execStream(
+    containerBin(),
+    [
+      'ps', '-a',
+      '--filter', `label=sdlc.owner=${bootId}`,
+      '--format', '{{.ID}}\t{{.Labels}}',
+    ],
+    { idleTimeoutMs: 60_000, tailBytes: 64 * 1024 },
+  );
+  if (result.exitCode !== 0) return [];
+
+  return result.tail
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('…['))
+    .map((line) => {
+      const [id, labels = ''] = line.split('\t');
+      return {
+        id: id!,
+        workspaceId: labelValue(labels, 'sdlc.workspace'),
+        branch: labelValue(labels, 'sdlc.branch'),
+      };
+    })
+    .filter((entry) => /^[0-9a-f]{12,64}$/.test(entry.id));
+}
+
+/** Podman renders labels as a comma-separated `k=v` list. */
+function labelValue(labels: string, key: string): string | undefined {
+  for (const pair of labels.split(',')) {
+    const [k, ...rest] = pair.split('=');
+    if (k?.trim() === key) return rest.join('=').trim() || undefined;
+  }
+  return undefined;
+}

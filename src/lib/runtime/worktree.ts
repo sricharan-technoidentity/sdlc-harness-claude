@@ -1,0 +1,177 @@
+/**
+ * Git worktrees — the workspace half of a sandbox.
+ *
+ * Invariant 1 lives here: the branch is the durable state and the worktree is
+ * a cache in front of it. Every worktree is cut on a NAMED branch; there is no
+ * code path that writes agent work anywhere else. Sandcastle's `head` and
+ * `merge-to-head` strategies are not ported and must not be — both write to the
+ * host repo's active branch, which is racy the moment two runs share a clone.
+ */
+import { access, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { execChecked, execStream } from '#lib/runtime/exec';
+
+export class WorktreeError extends Error {
+  override readonly name = 'WorktreeError';
+}
+
+export interface CreateWorktreeOptions {
+  /** Host clone the worktree is cut from. */
+  repoPath: string;
+  /** Where worktrees for this clone live. */
+  worktreeRoot: string;
+  workspaceId: string;
+  branch: string;
+  /** Commit-ish to branch from. Defaults to the clone's default branch. */
+  baseRef?: string;
+}
+
+export interface WorktreeInfo {
+  worktreePath: string;
+  branch: string;
+  baseRef: string;
+}
+
+const GIT_TIMEOUT_MS = 300_000;
+
+async function git(repoPath: string, args: string[], errorName = 'WorktreeError') {
+  return execChecked('git', ['-C', repoPath, ...args], {
+    idleTimeoutMs: GIT_TIMEOUT_MS,
+    errorName,
+    env: { GIT_TERMINAL_PROMPT: '0' },
+  });
+}
+
+/**
+ * What to branch from when the caller did not say.
+ *
+ * `origin/HEAD` is right when there is a remote, but a local demo repo has
+ * none — so fall back to whichever default branch actually exists. Guessing
+ * wrong here does not fail loudly, it silently branches from the wrong point,
+ * which is why the candidates are ordered rather than assumed.
+ */
+export async function detectBaseRef(repoPath: string): Promise<string> {
+  for (const ref of ['origin/HEAD', 'origin/main', 'origin/master', 'main', 'master']) {
+    const { exitCode } = await execStream('git', ['-C', repoPath, 'rev-parse', '--verify', '--quiet', ref], {
+      idleTimeoutMs: 60_000,
+    });
+    if (exitCode === 0) return ref;
+  }
+  return 'HEAD';
+}
+
+/**
+ * Cut a worktree on a named branch.
+ *
+ * Re-attaching to an existing branch is deliberate and load-bearing: recovery
+ * after worker loss re-provisions from the SAME branch, and the commits the
+ * dead worker made are already on it (invariant 1). A fresh `-b` there would
+ * discard exactly the work recovery exists to preserve.
+ */
+export async function createWorktree(options: CreateWorktreeOptions): Promise<WorktreeInfo> {
+  const baseRef = options.baseRef ?? (await detectBaseRef(options.repoPath));
+  const worktreePath = path.join(options.worktreeRoot, options.workspaceId);
+
+  if (await exists(worktreePath)) {
+    throw new WorktreeError(
+      `Worktree path ${worktreePath} already exists. A previous run left it behind; ` +
+        `remove it or use a fresh workspace id.`,
+    );
+  }
+
+  const branchExists = await refExists(options.repoPath, `refs/heads/${options.branch}`);
+  const args = branchExists
+    ? ['worktree', 'add', worktreePath, options.branch]
+    : ['worktree', 'add', '-b', options.branch, worktreePath, baseRef];
+
+  await git(options.repoPath, args);
+  return { worktreePath, branch: options.branch, baseRef };
+}
+
+async function refExists(repoPath: string, ref: string): Promise<boolean> {
+  const { exitCode } = await execStream('git', ['-C', repoPath, 'show-ref', '--verify', '--quiet', ref], {
+    idleTimeoutMs: 60_000,
+  });
+  return exitCode === 0;
+}
+
+/** Uncommitted or untracked content in the worktree. */
+export async function isDirty(worktreePath: string): Promise<boolean> {
+  const result = await execStream('git', ['-C', worktreePath, 'status', '--porcelain'], {
+    idleTimeoutMs: 60_000,
+  });
+  if (result.exitCode !== 0) return false;
+  return result.tail.trim().length > 0;
+}
+
+/** Commits on this branch since it diverged from `baseRef`. Shas only — invariant 3. */
+export async function collectCommits(worktreePath: string, baseRef: string): Promise<string[]> {
+  const result = await execStream(
+    'git',
+    ['-C', worktreePath, 'log', '--format=%H', `${baseRef}..HEAD`],
+    { idleTimeoutMs: 120_000, tailBytes: 64 * 1024 },
+  );
+  if (result.exitCode !== 0) return [];
+  return result.tail
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => /^[0-9a-f]{7,40}$/.test(line));
+}
+
+export interface RemoveWorktreeResult {
+  /** Set when the worktree was KEPT because it held uncommitted work. */
+  preservedWorktreePath?: string;
+}
+
+/**
+ * Remove a worktree, preserving it when it is dirty.
+ *
+ * Ported verbatim in behaviour from Sandcastle's `close()`. The preservation
+ * rule is not tidiness — a failed run's uncommitted state is usually the only
+ * evidence of why it failed, and deleting it turns a debuggable failure into a
+ * mystery. Committed work is safe either way; it is on the branch.
+ *
+ * Idempotent: a worktree that is already gone is a success.
+ */
+export async function removeWorktree(
+  repoPath: string,
+  worktreePath: string,
+  options: { preserveDirty?: boolean } = {},
+): Promise<RemoveWorktreeResult> {
+  if (!(await exists(worktreePath))) {
+    await pruneWorktrees(repoPath);
+    return {};
+  }
+
+  if ((options.preserveDirty ?? true) && (await isDirty(worktreePath))) {
+    return { preservedWorktreePath: worktreePath };
+  }
+
+  const removed = await execStream(
+    'git',
+    ['-C', repoPath, 'worktree', 'remove', '--force', worktreePath],
+    { idleTimeoutMs: GIT_TIMEOUT_MS },
+  );
+
+  if (removed.exitCode !== 0) {
+    // git refuses in cases that do not matter once the directory is gone (a
+    // locked or already-detached worktree). Removing the directory and pruning
+    // the metadata is the same end state.
+    await rm(worktreePath, { recursive: true, force: true });
+  }
+  await pruneWorktrees(repoPath);
+  return {};
+}
+
+async function pruneWorktrees(repoPath: string): Promise<void> {
+  await execStream('git', ['-C', repoPath, 'worktree', 'prune'], { idleTimeoutMs: 60_000 });
+}
+
+async function exists(target: string): Promise<boolean> {
+  try {
+    await access(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
