@@ -16,9 +16,20 @@
  *     discards the rest as it arrives; the full stream goes to disk, never to
  *     a payload (invariant 3).
  *
- *  3. THE IDLE WATCHDOG RESETS ON ANY OUTPUT LINE (risk register item 3),
- *     parseable or not. A process that is talking is alive even when nothing
- *     it says is understood.
+ *  3. THE IDLE WATCHDOG RESETS ON MEANINGFUL OUTPUT (risk register item 3, as
+ *     amended). The item says "any output line, parseable or not", and that is
+ *     right for the case it was written for: a process that is talking is alive
+ *     even when nothing it says is understood.
+ *
+ *     Phase 0 measured a case it was not written for. An unauthenticated Kiro
+ *     CLI does not fail — it opens an interactive SSO login and spins forever,
+ *     emitting a continuous progress line. Under "any output resets the timer"
+ *     that hang reads as perfect health and burns invokeAgent's four-hour
+ *     ceiling. So a line only counts as progress if it still says something
+ *     after spinner glyphs and ANSI control sequences are stripped, and if it
+ *     is not a verbatim repeat of the line before it. Both refinements are
+ *     conservative: real work produces varied output.
+ *     (docs/phase0-findings.md, "auth is SSO device-code, and failure is a hang")
  *
  *  4. `onLine` ERRORS ARE SWALLOWED (risk register item 10). The callback is
  *     usually a Temporal heartbeat. A throwing heartbeat must not kill the
@@ -33,6 +44,23 @@ import { EXEC_TAIL_BYTES } from '#lib/types';
 /** Default silence before a command is declared stalled. */
 const DEFAULT_IDLE_TIMEOUT_MS = 600_000;
 
+/**
+ * Spinner and progress glyphs: braille cycles, block elements, geometric shapes.
+ * Stripping these is what turns "▰▰▰▱▱▱▱ Logging in..." into "Logging in...",
+ * which the repeat check then recognises as one thing said over and over.
+ */
+const PROGRESS_GLYPHS = /[─-▟■-◿⠀-⣿]/g;
+const ANSI_ESCAPES = /\x1b\[[0-9;?]*[A-Za-z]/g;
+
+/** The visible content of a line, with decoration removed. */
+export function strippedContent(line: string): string {
+  return line
+    .replace(ANSI_ESCAPES, '')
+    .replace(/\r/g, '')
+    .replace(PROGRESS_GLYPHS, '')
+    .trim();
+}
+
 export interface ExecOptions {
   /**
    * Run through a shell. Off by default — see behaviour 1 above. Only set this
@@ -43,8 +71,14 @@ export interface ExecOptions {
   env?: Record<string, string | undefined>;
   /** Called per output line, stdout and stderr interleaved in arrival order. */
   onLine?: (line: string) => void;
-  /** Silence budget. Resets on every line. 0 disables the watchdog. */
+  /** Silence budget. Resets on every MEANINGFUL line (behaviour 3). 0 disables it. */
   idleTimeoutMs?: number;
+  /**
+   * Does this line count as progress? Defaults to "it has content once
+   * decoration is stripped, and it is not a verbatim repeat". Override for a
+   * command whose legitimate output really is repetitive.
+   */
+  isProgress?: (line: string, previous: string | undefined) => boolean;
   /** Cancellation. On abort, `onAbort` runs first so a container-side kill can land. */
   signal?: AbortSignal;
   /**
@@ -148,6 +182,7 @@ export async function execStream(
     let settled = false;
     let idleTimer: NodeJS.Timeout | undefined;
     let pending = '';
+    let lastMeaningful: string | undefined;
 
     const finish = (fn: () => void) => {
       if (settled) return;
@@ -187,6 +222,18 @@ export async function execStream(
 
     const emit = (line: string) => {
       lines += 1;
+
+      // Behaviour 3. The watchdog resets only for a line that says something
+      // new; a spinner repeating itself is not evidence of progress.
+      const content = strippedContent(line);
+      const progress = options.isProgress
+        ? options.isProgress(line, lastMeaningful)
+        : content.length > 0 && content !== lastMeaningful;
+      if (progress) {
+        lastMeaningful = content;
+        armWatchdog();
+      }
+
       // Behaviour 4. The callback is a heartbeat; its failure is not this
       // stream's problem and must not truncate the run.
       try {
@@ -200,7 +247,6 @@ export async function execStream(
       totalBytes += chunk.length;
       tail.push(chunk);
       logStream?.write(chunk);
-      armWatchdog(); // Behaviour 3: any output is liveness.
 
       pending += chunk.toString('utf8');
       const parts = pending.split('\n');
