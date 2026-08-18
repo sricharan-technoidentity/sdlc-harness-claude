@@ -1,5 +1,5 @@
 /**
- * Temporal Cloud connection.
+ * Temporal connection — two profiles behind one pair of functions.
  *
  * TypeScript, unlike Python's single `Client.connect()`, has two connection
  * classes with genuinely different requirements:
@@ -16,15 +16,46 @@
  *   1. the two paths are not symmetric (above)
  *   2. `tls: true` is required and NOT implied by passing `apiKey`
  *   3. the namespace is `<name>.<accountId>`, not the bare name
+ *
+ * Traps 2 and 3 are Cloud-only. The `local` profile — a loopback
+ * `TEMPORAL_ADDRESS`, i.e. `temporal server start-dev` — speaks plaintext with
+ * no API key, and its namespaces are bare names (`sdlc`), so applying the Cloud
+ * validation there would reject a correct config. The profile is derived from
+ * the address rather than configured separately: one variable cannot disagree
+ * with itself.
  */
 import { Client, Connection } from '@temporalio/client';
 import { NativeConnection } from '@temporalio/worker';
 
+export type TemporalProfile = 'local' | 'cloud';
+
 export interface TemporalConfig {
   address: string;
   namespace: string;
-  apiKey: string;
+  /** Cloud only. The local dev server authenticates nobody. */
+  apiKey?: string;
   taskQueue: string;
+  profile: TemporalProfile;
+}
+
+/**
+ * Loopback means the local dev server. Checked on the host part only, so an
+ * explicit port (the usual `localhost:7233`) does not defeat the match.
+ *
+ * Splitting the port cannot be a plain trailing-`:\d+` strip: bare IPv6 is all
+ * colons, and `::1` would lose its own tail. Bracketed form wins, then a lone
+ * colon is a port separator, and anything else is a bare IPv6 host.
+ */
+export function isLoopbackAddress(address: string): boolean {
+  const authority = address.replace(/^\w+:\/\//, '');
+  const bracketed = /^\[(.+)\]/.exec(authority);
+  const host = bracketed
+    ? bracketed[1]
+    : authority.split(':').length === 2
+      ? authority.split(':')[0]
+      : authority;
+
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0.0.0.0';
 }
 
 /**
@@ -37,8 +68,16 @@ export interface TemporalConfig {
 export function loadTemporalConfig(env: NodeJS.ProcessEnv = process.env): TemporalConfig {
   const address = req(env, 'TEMPORAL_ADDRESS');
   const namespace = req(env, 'TEMPORAL_NAMESPACE');
-  const apiKey = req(env, 'TEMPORAL_API_KEY');
   const taskQueue = env.TEMPORAL_TASK_QUEUE?.trim() || 'sdlc-agents';
+
+  // The local dev server has no TLS, no API key, and no namespace-shape rule.
+  // Returning early keeps the Cloud checks below untouched rather than
+  // threading a conditional through each of them.
+  if (isLoopbackAddress(address)) {
+    return { address, namespace, taskQueue, profile: 'local' };
+  }
+
+  const apiKey = req(env, 'TEMPORAL_API_KEY');
 
   // Trap 3. Cloud namespaces are `<name>.<accountId>`. Passing the bare name
   // authenticates fine and then silently resolves nothing.
@@ -68,16 +107,20 @@ export function loadTemporalConfig(env: NodeJS.ProcessEnv = process.env): Tempor
     );
   }
 
-  return { address, namespace, apiKey, taskQueue };
+  return { address, namespace, apiKey, taskQueue, profile: 'cloud' };
 }
 
 /** Client connection — for starting workflows, sending signals, running queries. */
 export async function connectClient(config = loadTemporalConfig()): Promise<Client> {
-  const connection = await Connection.connect({
-    address: config.address,
-    apiKey: config.apiKey,
-    tls: true, // Trap 2: required, and not implied by apiKey.
-  });
+  const connection = await Connection.connect(
+    config.profile === 'local'
+      ? { address: config.address } // Plaintext: no TLS terminator in front of the dev server.
+      : {
+          address: config.address,
+          apiKey: config.apiKey,
+          tls: true, // Trap 2: required, and not implied by apiKey.
+        },
+  );
 
   return new Client({
     connection,
@@ -88,8 +131,15 @@ export async function connectClient(config = loadTemporalConfig()): Promise<Clie
 /**
  * Worker connection. Note the metadata header — this is the asymmetry that
  * costs people an afternoon, because the client above works without it.
+ *
+ * The header is Cloud routing metadata; the dev server routes on the namespace
+ * passed to `Worker.create()` alone, so the local branch omits it.
  */
 export async function connectWorker(config = loadTemporalConfig()): Promise<NativeConnection> {
+  if (config.profile === 'local') {
+    return NativeConnection.connect({ address: config.address });
+  }
+
   return NativeConnection.connect({
     address: config.address,
     apiKey: config.apiKey,
@@ -116,6 +166,7 @@ function req(env: NodeJS.ProcessEnv, key: string): string {
  */
 if (process.argv[1]?.endsWith('connection.ts')) {
   const config = loadTemporalConfig();
+  console.log(`profile   : ${config.profile}`);
   console.log(`namespace : ${config.namespace}`);
   console.log(`address   : ${config.address}`);
 
@@ -131,13 +182,18 @@ if (process.argv[1]?.endsWith('connection.ts')) {
   if (retentionDays < 8) {
     console.warn(
       `\n[warn] Retention is ${retentionDays} days but the approval gate can park for 7. ` +
-        `Raise retention in the Cloud UI before phase 4, or shorten the gate.`,
+        (config.profile === 'local'
+          ? `Recreate the namespace with --retention 720h, or shorten the gate.`
+          : `Raise retention in the Cloud UI before phase 4, or shorten the gate.`),
     );
   }
   await client.connection.close();
 
   const workerConnection = await connectWorker(config);
-  console.log(`\n[ok] NativeConnection (worker path) connected — metadata header accepted.`);
+  console.log(
+    `\n[ok] NativeConnection (worker path) connected` +
+      (config.profile === 'local' ? `.` : ` — metadata header accepted.`),
+  );
   await workerConnection.close();
 
   console.log(`\nBoth paths verified.`);
