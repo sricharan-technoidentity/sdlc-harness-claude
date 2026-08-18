@@ -324,6 +324,57 @@ than a quiet edit.
 
 ---
 
+## Phase 2 — deviations
+
+### P2-a. Risk register item 3 is wrong for the failure Phase 0 measured
+
+Item 3 says the idle watchdog resets on "ANY output line, parseable or not". That
+is right for the case it was written for — a process that is talking is alive
+even when nothing it says is understood.
+
+It is wrong for the auth hang. An unauthenticated Kiro CLI does not fail; it
+opens an SSO login and emits a spinner indefinitely. Under item 3 as written that
+hang resets the timer forever and `invokeAgent` burns its full four-hour ceiling
+while looking healthy.
+
+**Amended, with the operator's agreement:** a line resets the watchdog only if it
+still has content once spinner glyphs and ANSI sequences are stripped, AND it is
+not a verbatim repeat of the previous line. Both refinements are conservative —
+real work produces varied output. Implemented in `runtime/exec.ts`
+(`strippedContent`), overridable per call via `isProgress`.
+
+Paired with a **credential pre-flight** in `runtime/agents/kiro.ts`: a bounded
+`--list-sessions` probe that fails fast and non-retryably. A read-only command
+that does not answer in 30s is the signal, and it needs no knowledge of where
+credentials live — which matters, because that is exactly what differs between an
+API key and a cached SSO session.
+
+### P2-b. `issueToPr` temporarily produces no typed report
+
+`runIteration` composes B1 and B4 only. Report extraction is B6, which lands in
+phase 3, so nothing parses the agent's tagged block and `status.report` /
+`IssueToPrResult.reports` stay empty. The PR body already handles this ("The
+agent produced no structured report"), and `test/workflow.test.ts` asserts the
+absence explicitly rather than quietly dropping the assertion. **Restore with B6.**
+
+This is a real functional regression for the window between phases 2 and 3, not
+a test relaxation.
+
+### P2-c. Phase 2 was built and gated against a stand-in, not Kiro
+
+`test/fixtures/kiro/` still does not exist and §4.2 items 1, 4 and 5 remain
+unanswered, so `runtime/agents/kiro.ts` assumes as little as possible about the
+output: it never requires a structured format, works whether output streams or
+arrives all at once, and tolerates non-agent chatter. Its flag construction IS
+evidence-based — every flag was verified against a real `kiro-cli chat --help`
+(CLI 2.18.1). Its **stream handling is not**. The gates were run against
+`scripts/dummy-kiro.mjs`, which exercises both branches of every open question.
+
+What this does not prove: that Kiro emits the completion token verbatim, what its
+session id looks like in real output, or whether usage data exists at all.
+
+---
+
 ## Summary of deviations to fold into the work order
 
 1. §3.2 / §11 item 12 — `C:\…` volume paths work; the fail-fast path-translation
@@ -355,3 +406,7 @@ than a quiet edit.
     §8.4's parity inventory should name this explicitly.
 14. §7.1 — the provisioning chain sits outside `withWorkspace`'s teardown scope, so an
     A4/A5 failure leaks the container until the reaper runs (P1-c, open).
+15. §11 item 3 — "any output line" cannot detect the auth hang, which emits output
+    continuously. Amended to meaningful lines plus a credential pre-flight (P2-a).
+16. §6.2 — `runIteration` is B1+B4 until phase 3, so `issueToPr` produces no typed
+    report in the meantime (P2-b).

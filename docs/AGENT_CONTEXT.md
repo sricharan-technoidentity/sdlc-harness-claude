@@ -23,7 +23,15 @@ first-party runtime, Docker → Podman, Claude Code → Kiro CLI, Temporal Cloud
 server — and decomposes five coarse activities into sixteen fine-grained ones for
 observability. See §10 and `docs/temporal-native-migration.md`.
 
-**Where it stands:** Phase 0(a) is done — a local dev server runs with persistence
+**Where it stands (phases 1 and 2 gated):** the agent run path no longer imports
+Sandcastle — `drill:agent` completes with the package removed from `node_modules`.
+`issueToPr` runs end-to-end on Podman + a local dev server through `runIteration`
+(B1 renderPrompt + B4 invokeAgent), with the §6.1/§6.4 activities as distinct events
+and search attributes upserted at each stage. Two open consequences: no typed report
+until B6 (phase 3), and phase 2 was gated against `scripts/dummy-kiro.mjs` because
+Kiro credentials are unavailable. Details in `docs/phase0-findings.md`.
+
+**Phase 0:** Phase 0(a) is done — a local dev server runs with persistence
 (`.temporal/temporal.db`), namespace `sdlc` exists at 720h retention with the four search
 attributes, and `connection.ts` has a local profile selected by a loopback address.
 Phase 0(b) ran: Podman 5.8.3 works rootless on a WSL2 machine and bind mounts round-trip,

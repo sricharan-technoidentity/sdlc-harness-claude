@@ -1,6 +1,7 @@
 # Migration: from `@ai-hero/sandcastle` to a first-party, Temporal-native sandbox runtime — **Podman + Kiro CLI + local Temporal dev server**
 
-**Status:** in progress — Phase 0 done except the Kiro fixtures; **Phase 1 gate passed**.
+**Status:** in progress — **Phases 1 and 2 gates passed**; Phase 0's Kiro fixtures are
+still missing, so phase 2 was built and gated against a stand-in agent.
 
 Phase 1 (container + worktree runtime, activities A2-A5 and D1-D3) is verified on
 Podman + a local dev server inside WSL2: `sandboxSmoke` completes with A2-A5 as four
@@ -8,6 +9,14 @@ distinct events and D1-D3 as three, and `npm run audit` passes with a 316-byte l
 payload. Three defects the work order did not predict were found by running it and are
 recorded in [`phase0-findings.md`](phase0-findings.md) (P1-a `podman exec --`, P1-b the
 parent `.git` mount, P1-c teardown does not cover provisioning failures — open).
+
+Phase 2 (agent runtime, B1 and B4) removes Sandcastle from the run path — proven by
+running `drill:agent` to completion with the package physically absent from
+`node_modules`. `issueToPr` completes end-to-end through `runIteration` with search
+attributes upserted at every stage. Two deviations, both in `phase0-findings.md`: §11
+item 3's watchdog rule cannot detect the measured auth hang and was amended to
+meaningful lines plus a credential pre-flight (P2-a), and `issueToPr` produces no typed
+report until B6 lands in phase 3 (P2-b).
 
 | Phase 0 part | State (2026-08-18) |
 |---|---|
