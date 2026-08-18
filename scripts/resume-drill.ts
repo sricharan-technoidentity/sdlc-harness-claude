@@ -18,6 +18,7 @@ import { docker } from '@ai-hero/sandcastle/sandboxes/docker';
 import { claudeCode } from '@ai-hero/sandcastle';
 import path from 'node:path';
 import { createActivities } from '#lib/activities';
+import { kiro } from '#lib/runtime/agents/kiro';
 import * as registry from '#lib/registry';
 import type { ImplementReport } from '#lib/schemas';
 
@@ -28,6 +29,11 @@ if (!repoUrl) {
 }
 
 
+// This drill still exercises the SUPERSEDED Sandcastle path on purpose. Session
+// capture, restore and locate-by-id are B2/B3/B5, which land in phase 3; until
+// then Sandcastle is the only thing here that can resume a conversation, and
+// pointing this at the first-party runner would test a resume that does not
+// exist yet. Ported with the rest of the session work.
 const activities = createActivities({
   agent: claudeCode(process.env.AGENT_MODEL ?? 'claude-sonnet-4-6', {
     permissionMode: 'bypassPermissions',
@@ -36,6 +42,7 @@ const activities = createActivities({
     imageName: process.env.SANDCASTLE_IMAGE ?? 'sdlc-agent:latest',
     env: { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? '' },
   }),
+  agentRunner: kiro(),
   repoRoot: path.resolve('./worktrees'),
   logRoot: path.resolve('./logs'),
 });

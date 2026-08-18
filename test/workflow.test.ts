@@ -33,6 +33,25 @@ let env: TestWorkflowEnvironment;
 
 beforeAll(async () => {
   env = await TestWorkflowEnvironment.createTimeSkipping();
+
+  // issueToPr upserts search attributes at every stage transition (§7.4).
+  // Upserting a key the namespace does not know is not a soft failure — it
+  // fails the workflow task, which retries forever and hangs the test rather
+  // than failing it. The dev server gets these from `npm run temporal:setup`;
+  // the test server needs them registered here.
+  await env.client.connection.operatorService
+    .addSearchAttributes({
+      namespace: 'default',
+      searchAttributes: {
+        SdlcRepo: 2, // KEYWORD
+        SdlcBranch: 2,
+        SdlcStage: 2,
+        SdlcIssueNumber: 3, // INT
+      },
+    })
+    .catch(() => {
+      // Already registered, or a server build that ships them. Either is fine.
+    });
 }, 120_000);
 
 afterAll(async () => {
@@ -101,6 +120,22 @@ function mockActivities(options: MockOptions = {}): Activities {
       }
       const exitCode = exitCodes[execs++] ?? exitCodes.at(-1) ?? 0;
       return { exitCode, tail: exitCode === 0 ? 'ok' : 'AssertionError: expected 5', logPath: '/tmp/x.log' };
+    },
+    // B1 + B4 (§6.2). runIteration composes them workflow-side.
+    async renderPrompt(input: { iteration: number }) {
+      return {
+        promptPath: `/home/agent/workspace/.sdlc/prompt-${input.iteration}.md`,
+        promptBytes: 512,
+      };
+    },
+    async invokeAgent() {
+      return {
+        exitCode: 0,
+        completionSignal: '<promise>COMPLETE</promise>',
+        sessionId: 'session-1',
+        logPath: '/tmp/agent.log',
+        linesSeen: 12,
+      };
     },
     async runAgent() {
       return {
@@ -263,7 +298,13 @@ describe('issueToPr', () => {
         status = await handle.query(statusQuery);
       }
       expect(status.testsPassing).toBe(true);
-      expect(status.report?.summary).toBe('fixed');
+
+      // The typed report is NOT asserted here, and its absence is a real
+      // temporary regression rather than a relaxed test. Extraction is B6
+      // (migration doc §6.2), which lands in phase 3; until then runIteration
+      // composes B1 and B4 only, so nothing parses the agent's tagged block and
+      // `status.report` stays undefined. Restore this assertion with B6.
+      expect(status.report).toBeUndefined();
 
       await handle.signal(approveSignal, { approved: true });
       await handle.result();
