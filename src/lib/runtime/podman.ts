@@ -22,6 +22,17 @@ import { execChecked, execStream, type ExecOptions, type ExecOutcome } from '#li
 /** Where the worktree is mounted inside every agent container. */
 export const CONTAINER_WORKDIR = '/home/agent/workspace';
 
+/**
+ * The agent's home inside the container, set explicitly.
+ *
+ * `--userns=keep-id` injects a passwd entry for the HOST uid, and that entry
+ * displaces the image's `ENV HOME`. Measured result: `printenv HOME` comes back
+ * EMPTY. Anything that writes to `~` then fails — and Kiro's session store is
+ * `~/.kiro`, so resume would break with no obvious cause. Setting HOME at
+ * creation is the fix; nothing may rely on the image's default.
+ */
+export const CONTAINER_HOME = '/home/agent';
+
 /** Bounded wait for a created container to report running. */
 const START_TIMEOUT_MS = 60_000;
 const START_POLL_MS = 500;
@@ -160,6 +171,10 @@ export async function createContainer(options: CreateContainerOptions): Promise<
   if (options.network) args.push('--network', options.network);
   if (options.cpus) args.push('--cpus', options.cpus);
 
+  // See CONTAINER_HOME: keep-id leaves HOME empty, which breaks every tool that
+  // writes to `~`. Set before the caller's env so an explicit override wins.
+  args.push('--env', `HOME=${CONTAINER_HOME}`);
+
   // Secrets exist in the container environment and nowhere else — never in a
   // prompt, never in an activity result, never in a Temporal payload.
   for (const [key, value] of Object.entries(options.env ?? {})) {
@@ -257,7 +272,12 @@ export async function exec(
 
   const { shell: _shell, onAbort, ...rest } = options;
 
-  return execStream(containerBin(), ['exec', containerId, ...inner], {
+  // HOME has to be set on the EXEC too, not just at creation. Measured: with
+  // `--userns=keep-id`, `podman exec` re-derives the environment from the
+  // injected passwd entry and the container's own HOME does not survive —
+  // `printenv HOME` comes back empty even when `podman run --env HOME=...` was
+  // given. Every tool writing to `~` fails, silently and much later.
+  return execStream(containerBin(), ['exec', '--env', `HOME=${CONTAINER_HOME}`, containerId, ...inner], {
     ...rest,
     // Killing the local `podman exec` client leaves the in-container process
     // running (risk register item 5). Signal the container itself.
