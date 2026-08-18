@@ -49,12 +49,39 @@ function mockActivities(options: FleetMockOptions): Activities {
     async ping(label: string) {
       return label;
     },
-    async provisionWorkspace(input: ProvisionWorkspaceInput) {
-      const workspaceId = `ws-${workspaceRepo.size}`;
-      workspaceRepo.set(workspaceId, input.repoUrl);
-      return { workspaceId, taskQueue: TASK_QUEUE, branch: input.branch };
+    // §6.1: A2 carries the repo identity and decides placement; A3 is where a
+    // workspace id first exists, so the repo mapping is completed there.
+    async prepareRepo(input: { repoUrl: string }) {
+      return { repoPath: input.repoUrl, taskQueue: TASK_QUEUE, defaultBranch: 'main' };
     },
-    async teardownWorkspace() {},
+    async createWorktree(input: { repoPath: string; branch: string }) {
+      const workspaceId = `ws-${workspaceRepo.size}`;
+      workspaceRepo.set(workspaceId, input.repoPath);
+      return {
+        workspaceId,
+        worktreePath: `/worktrees/${workspaceId}`,
+        branch: input.branch,
+        baseRef: 'main',
+      };
+    },
+    async startContainer() {
+      return { containerId: 'abc123def456', containerWorkdir: '/home/agent/workspace' };
+    },
+    async verifyWorkspace() {
+      return {
+        podmanVersion: 'running',
+        gitVersion: 'git version 2.43.0',
+        uidGidOk: true,
+        containerUser: '1000:1000',
+      };
+    },
+    async stopContainer() {
+      return { stopped: true };
+    },
+    async removeWorktree() {
+      return {};
+    },
+    async unregisterWorkspace() {},
     async execInSandbox(input: ExecInput) {
       const repo = workspaceRepo.get(input.workspaceId) ?? '';
 

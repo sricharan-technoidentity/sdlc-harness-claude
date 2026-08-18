@@ -56,12 +56,40 @@ function mockActivities(options: MockOptions = {}): Activities {
     async ping(label: string) {
       return `${label} (mock)`;
     },
-    async provisionWorkspace(input: ProvisionWorkspaceInput) {
+    // Provisioning is four activities now (§6.1). A2 is the one that decides
+    // placement, so it is still the mock that must return the queue the test
+    // Worker polls — otherwise the pinned calls go nowhere and the test hangs.
+    async prepareRepo(input: { repoUrl: string }) {
       provisions++;
-      // Must be the queue the test Worker polls, or pinned calls hang.
-      return { workspaceId: `ws-${provisions}`, taskQueue: TASK_QUEUE, branch: input.branch };
+      return { repoPath: input.repoUrl, taskQueue: TASK_QUEUE, defaultBranch: 'main' };
     },
-    async teardownWorkspace() {},
+    async createWorktree(input: { repoPath: string; branch: string }) {
+      return {
+        workspaceId: `ws-${provisions}`,
+        worktreePath: `/worktrees/ws-${provisions}`,
+        branch: input.branch,
+        baseRef: 'main',
+      };
+    },
+    async startContainer() {
+      return { containerId: 'abc123def456', containerWorkdir: '/home/agent/workspace' };
+    },
+    async verifyWorkspace() {
+      return {
+        podmanVersion: 'running',
+        gitVersion: 'git version 2.43.0',
+        uidGidOk: true,
+        containerUser: '1000:1000',
+      };
+    },
+    // Teardown is three activities (§6.4), split for observability only.
+    async stopContainer() {
+      return { stopped: true };
+    },
+    async removeWorktree() {
+      return {};
+    },
+    async unregisterWorkspace() {},
     async execInSandbox() {
       // Simulate the holding worker dying part-way through the first workspace.
       if (options.loseSandboxOnce && provisions === 1) {

@@ -85,7 +85,7 @@ export async function withWorkspace<T>(
 ): Promise<T> {
   const { recoverOnSandboxLost = true, ...provisionInput } = options;
 
-  let handle = await sharedActivities.provisionWorkspace(provisionInput);
+  let handle = await provisionWorkspace(provisionInput);
   let attempted = false;
 
   for (;;) {
@@ -103,12 +103,46 @@ export async function withWorkspace<T>(
 
       // Re-provision from the SAME branch: the commits are already there, so
       // the new worker picks up where the dead one left off.
-      handle = await sharedActivities.provisionWorkspace({
-        ...provisionInput,
-        branch: handle.branch,
-      });
+      handle = await provisionWorkspace({ ...provisionInput, branch: handle.branch });
     }
   }
+}
+
+/**
+ * The granular provisioning chain (§6.1): A2 on the shared queue, then A3-A5
+ * pinned to whichever worker served A2.
+ *
+ * Four events in event history instead of one. The point is diagnostic: a run
+ * that fails during provisioning now names the step — clone, worktree,
+ * container, or verify — instead of reporting one opaque `provisionWorkspace`
+ * failure that could be any of them.
+ *
+ * Recovery re-enters here, so a lost worker re-runs A3-A5 on a fresh host
+ * rather than repeating an undifferentiated re-provision.
+ */
+async function provisionWorkspace(
+  input: ProvisionWorkspaceInput,
+): Promise<{ workspaceId: string; branch: string; taskQueue: string }> {
+  // A2 — shared queue. Whichever worker answers owns everything after this.
+  const repo = await sharedActivities.prepareRepo({ repoUrl: input.repoUrl });
+  const pinned = pinnedActivities(repo.taskQueue);
+
+  // A3 — the named branch, i.e. the durable state (invariant 1).
+  const worktree = await pinned.createWorktree({
+    repoPath: repo.repoPath,
+    branch: input.branch,
+    baseRef: input.baseRef,
+  });
+
+  // A4 — container. A5 — the explicit ready marker.
+  await pinned.startContainer({ workspaceId: worktree.workspaceId });
+  await pinned.verifyWorkspace({ workspaceId: worktree.workspaceId });
+
+  return {
+    workspaceId: worktree.workspaceId,
+    branch: worktree.branch,
+    taskQueue: repo.taskQueue,
+  };
 }
 
 async function runBody<T>(
@@ -131,8 +165,27 @@ async function runBody<T>(
   } finally {
     // Point 1 above. Without nonCancellable, a cancelled workflow leaks the
     // container and its worktree.
+    //
+    // D1 -> D2 -> D3 run as three separate activities so a teardown that only
+    // half-ran shows WHICH third it reached. Each failure is logged and
+    // swallowed: cleanup must never turn a successful run into a failed one,
+    // and anything left behind is collected by the next worker's label-based
+    // reaper.
     await CancellationScope.nonCancellable(async () => {
-      await pinned.teardownWorkspace(handle.workspaceId);
+      for (const step of [
+        { name: 'stopContainer', run: () => pinned.stopContainer(handle.workspaceId) },
+        { name: 'removeWorktree', run: () => pinned.removeWorktree({ workspaceId: handle.workspaceId }) },
+        { name: 'unregisterWorkspace', run: () => pinned.unregisterWorkspace(handle.workspaceId) },
+      ]) {
+        try {
+          await step.run();
+        } catch (error) {
+          log.warn(`Teardown step ${step.name} failed; the reaper will collect what is left.`, {
+            workspaceId: handle.workspaceId,
+            error: String(error),
+          });
+        }
+      }
     });
   }
 }
