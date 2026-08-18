@@ -1,5 +1,5 @@
 /**
- * Cross-process orphan reaping.
+ * Cross-process orphan reaping, by container label.
  *
  * `registry.startReaper()` only sweeps workspaces in its OWN process Map. When
  * a worker is SIGKILLed (or the box loses power), that Map dies with it and the
@@ -7,114 +7,92 @@
  * exists. On a long-lived fleet that is a slow disk leak.
  *
  * Reaping by container age would be unsafe: on a host running two workers, the
- * younger one would kill the elder's live containers. So ownership is recorded
- * on disk keyed by pid. A worker reaps only containers whose owning process is
- * demonstrably gone.
+ * younger one would kill the elder's live containers. So ownership has to be
+ * recorded somewhere.
  *
- * Containers are matched by their `/home/agent/workspace` bind-mount source,
- * which equals `sandbox.worktreePath` — sandcastle exposes no container id and
- * accepts no labels (verified in 0.12.0).
+ * It used to be recorded in pid-keyed JSON files under the log root, because
+ * Sandcastle exposed no container id and accepted no labels. That mechanism is
+ * DELETED, and with it three findings:
+ *
+ *   14/15 — pid is a meaningless identity in a container (it is almost always
+ *           1), so both the queue name and the `kill(pid, 0)` liveness check
+ *           were wrong wherever workers were containerised.
+ *   16    — the ownership files were written non-atomically into the log root,
+ *           so a crash mid-write left a file that parsed as "owns nothing".
+ *
+ * Now we create the containers, so they carry `sdlc.owner=<bootId>` and Podman's
+ * own storage is the single source of truth. There is no second copy to go
+ * stale. A worker reaps containers whose owner id is not its own AND is not any
+ * live worker's — established by asking the containers, not the filesystem.
  */
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import path from 'node:path';
+import { bootId } from '#lib/affinity';
+import { listByOwner, removeContainer, containerBin } from '#lib/runtime/podman';
+import { execStream } from '#lib/runtime/exec';
 
-const exec = promisify(execFile);
-
-interface OwnershipFile {
-  pid: number;
-  startedAt: number;
-  worktreePaths: string[];
+/**
+ * Owner ids seen as live. A worker publishes its own on startup and refreshes
+ * nothing: the id is only meaningful while the process that minted it runs, and
+ * the process holds it in memory for exactly that long.
+ */
+export function ownerId(): string {
+  return bootId();
 }
 
-let stateDir = '';
-let owned = new Set<string>();
-
-export function initOwnership(logRoot: string): string {
-  stateDir = path.join(logRoot, '.workers');
-  return stateDir;
+interface LabelledContainer {
+  id: string;
+  owner: string;
 }
 
-/** Record that this process holds a worktree. Best-effort: never blocks work. */
-export async function claim(worktreePath: string): Promise<void> {
-  owned.add(worktreePath);
-  await persist();
-}
-
-export async function release(worktreePath: string): Promise<void> {
-  owned.delete(worktreePath);
-  await persist();
-}
-
-export async function releaseAll(): Promise<void> {
-  owned = new Set();
-  try {
-    await rm(ownershipPath(process.pid), { force: true });
-  } catch {
-    /* shutting down anyway */
+/** Every sdlc container on this host, with its owner label. */
+async function allSdlcContainers(): Promise<LabelledContainer[]> {
+  const result = await execStream(
+    containerBin(),
+    ['ps', '-a', '--filter', 'label=sdlc.owner', '--format', '{{.ID}}\t{{.Labels}}'],
+    { idleTimeoutMs: 60_000, tailBytes: 64 * 1024 },
+  );
+  if (result.exitCode !== 0) {
+    console.warn('[reaper] could not list containers:', result.tail.trim());
+    return [];
   }
-}
 
-async function persist(): Promise<void> {
-  if (!stateDir) return;
-  try {
-    await mkdir(stateDir, { recursive: true });
-    const payload: OwnershipFile = {
-      pid: process.pid,
-      startedAt: Date.now(),
-      worktreePaths: [...owned],
-    };
-    await writeFile(ownershipPath(process.pid), JSON.stringify(payload), 'utf8');
-  } catch (error) {
-    console.warn('[reaper] could not persist ownership:', error);
+  const out: LabelledContainer[] = [];
+  for (const line of result.tail.split('\n')) {
+    const [id, labels = ''] = line.trim().split('\t');
+    if (!id || !/^[0-9a-f]{12,64}$/.test(id)) continue;
+    const owner = labels
+      .split(',')
+      .map((pair) => pair.split('='))
+      .find(([key]) => key?.trim() === 'sdlc.owner')?.[1]
+      ?.trim();
+    if (owner) out.push({ id, owner });
   }
-}
-
-function ownershipPath(pid: number): string {
-  return path.join(stateDir, `${pid}.json`);
+  return out;
 }
 
 /**
- * Startup sweep: remove containers owned by dead workers.
+ * Startup sweep: remove containers owned by workers that are no longer running.
+ *
+ * `liveOwners` is how a host with two workers stays safe. A caller that cannot
+ * enumerate its siblings should pass nothing, in which case only containers
+ * whose owner differs from ours are candidates — which is correct on the
+ * one-worker-per-host topology this fleet actually runs, and is why the sweep
+ * happens at STARTUP, before this worker has created anything of its own.
  *
  * Returns the number reaped. Failures are logged, never thrown — a worker that
  * cannot reap should still start and serve traffic.
  */
-export async function reapOrphans(): Promise<number> {
-  if (!stateDir) return 0;
+export async function reapOrphans(liveOwners: string[] = []): Promise<number> {
+  const mine = ownerId();
+  const live = new Set([mine, ...liveOwners]);
 
-  let files: string[];
-  try {
-    files = (await readdir(stateDir)).filter((f) => f.endsWith('.json'));
-  } catch {
-    return 0; // No state dir yet: nothing has ever run here.
-  }
-
-  const abandoned: string[] = [];
-  for (const file of files) {
-    const pid = Number(path.basename(file, '.json'));
-    if (!Number.isFinite(pid) || pid === process.pid) continue;
-    if (isAlive(pid)) continue; // A live sibling — leave its containers alone.
-
-    try {
-      const parsed = JSON.parse(await readFile(path.join(stateDir, file), 'utf8')) as OwnershipFile;
-      abandoned.push(...parsed.worktreePaths);
-    } catch {
-      /* unreadable state file — drop it below */
-    }
-    await rm(path.join(stateDir, file), { force: true });
-  }
-
-  if (abandoned.length === 0) return 0;
-
-  const containers = await sandcastleContainers();
+  const containers = await allSdlcContainers();
   let reaped = 0;
-  for (const { id, worktreePath } of containers) {
-    if (!worktreePath || !abandoned.includes(worktreePath)) continue;
+
+  for (const { id, owner } of containers) {
+    if (live.has(owner)) continue; // Ours, or a live sibling's.
     try {
-      await exec('docker', ['rm', '-f', id]);
-      console.warn(`[reaper] removed orphaned container ${id.slice(0, 12)} (${worktreePath})`);
+      await removeContainer(id);
+      console.warn(`[reaper] removed orphaned container ${id.slice(0, 12)} (owner ${owner.slice(0, 8)})`);
       reaped++;
     } catch (error) {
       console.error(`[reaper] failed to remove ${id.slice(0, 12)}:`, error);
@@ -123,41 +101,16 @@ export async function reapOrphans(): Promise<number> {
   return reaped;
 }
 
-/** True if the pid exists. Signal 0 tests for existence without delivering one. */
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM means it exists but belongs to another user — still alive.
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
+/** Remove every container this process owns. Called on shutdown. */
+export async function removeOwnContainers(): Promise<number> {
+  let removed = 0;
+  for (const { id } of await listByOwner(ownerId())) {
+    try {
+      await removeContainer(id);
+      removed++;
+    } catch (error) {
+      console.error(`[reaper] failed to remove own container ${id.slice(0, 12)}:`, error);
+    }
   }
-}
-
-/** All sandcastle containers on this host, with the worktree each has mounted. */
-async function sandcastleContainers(): Promise<{ id: string; worktreePath?: string }[]> {
-  try {
-    const { stdout } = await exec('docker', [
-      'ps', '-a', '--filter', 'name=sandcastle-', '--format', '{{.ID}}',
-    ]);
-    const ids = stdout.split('\n').map((s) => s.trim()).filter(Boolean);
-    if (ids.length === 0) return [];
-
-    const { stdout: inspected } = await exec('docker', [
-      'inspect', ...ids,
-      '--format', '{{.ID}}\t{{range .Mounts}}{{if eq .Destination "/home/agent/workspace"}}{{.Source}}{{end}}{{end}}',
-    ]);
-
-    return inspected
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((line) => {
-        const [id, worktreePath] = line.split('\t');
-        return { id: id!, worktreePath: worktreePath || undefined };
-      });
-  } catch (error) {
-    console.warn('[reaper] could not list containers:', error);
-    return [];
-  }
+  return removed;
 }

@@ -23,12 +23,15 @@ export const APPROVAL_REJECTED = 'ApprovalRejectedError';
  * a container start and ~30s to arrive at the same answer.
  */
 const NON_RETRYABLE_TAGS = new Set([
-  'CwdError', // bad or missing host repo directory
+  'CwdError', // bad or missing host repo directory, or an unusable worktree mount
   'ConfigDirError', // malformed .sandcastle config
   'InitError', // provider could not initialise at all
   'PromptError', // prompt file missing or malformed
   'ValidationError', // caller passed something structurally invalid
   'InvalidArgumentError',
+  // A missing image is a deployment mistake. Three attempts pull the same
+  // nothing and cost three container starts to say so.
+  'ImageNotFoundError',
   // The token cannot write to this remote. No number of retries grants it
   // access, and retrying buries the real cause — a credential scope problem —
   // under three identical 403s.
@@ -44,6 +47,10 @@ const RETRYABLE_TAGS = new Set([
   'ContainerStartTimeoutError',
   'DockerError',
   'PodmanError',
+  // Ours, from runtime/worktree.ts. Usually a transient index.lock from a
+  // concurrent git process on the same clone.
+  'WorktreeError',
+  'ExecError',
   'WorktreeTimeoutError',
   'GitSetupTimeoutError',
   'CommitCollectionTimeoutError',
@@ -95,10 +102,32 @@ export function toApplicationFailure(error: unknown, context: Record<string, unk
 
   throw ApplicationFailure.create({
     type: tag,
-    message: `${tag}: ${message}`,
+    // Finding 21: `message` lands in event history exactly like `details`, but
+    // nothing guarded it and the audit script never scanned it. A failed clone
+    // or fetch puts the credentialed remote URL straight into this string.
+    message: redact(`${tag}: ${message}`),
     nonRetryable,
     details: [sanitiseDetails({ ...context, ...extractSafeFields(error) })],
   });
+}
+
+/**
+ * Strip credentials from anything bound for event history.
+ *
+ * Ordered from most to least structural. The URL form is the one that actually
+ * leaked; the bare-token patterns are a backstop for tokens that reach a
+ * message some other way (a git error quoting a header, an env dump in a
+ * stack trace).
+ */
+export function redact(text: string): string {
+  return text
+    // https://user:token@host -> https://***:***@host
+    .replace(/(\w+:\/\/)[^/\s:@]+:[^/\s@]+@/g, '$1***:***@')
+    // Provider token shapes, whatever they are embedded in.
+    .replace(/\bghp_[A-Za-z0-9]{16,}/g, 'ghp_***')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}/g, 'github_pat_***')
+    .replace(/\bsk-ant-[A-Za-z0-9-_]{16,}/g, 'sk-ant-***')
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+/g, 'eyJ***');
 }
 
 /** Pull the reference-shaped fields Sandcastle attaches to its richer errors. */
@@ -122,8 +151,9 @@ function extractSafeFields(error: unknown): Record<string, unknown> {
 function sanitiseDetails(details: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(details)) {
-    if (typeof value === 'string' && value.length > 1_000) {
-      out[key] = `${value.slice(0, 1_000)}…[truncated]`;
+    if (typeof value === 'string') {
+      const safe = redact(value);
+      out[key] = safe.length > 1_000 ? `${safe.slice(0, 1_000)}…[truncated]` : safe;
     } else {
       out[key] = value;
     }

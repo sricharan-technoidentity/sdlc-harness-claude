@@ -91,6 +91,81 @@ export interface PublishResult {
   commitShas: string[];
 }
 
+/* ------------------------------------------------------------------ *
+ * Granular provisioning + teardown (migration doc §6.1 / §6.4).
+ *
+ * One activity per step, so a failed run's event history reads like a
+ * checklist with exactly one unchecked box. Every result below is
+ * reference-shaped and bounded — paths, ids, shas, counts, versions — because
+ * all of it lands in event history (invariant 3).
+ * ------------------------------------------------------------------ */
+
+/** A2 — runs on the SHARED queue and discovers which worker owns everything after it. */
+export interface PrepareRepoInput {
+  repoUrl: string;
+}
+
+export interface PrepareRepoResult {
+  /** Host clone path on the worker that served this. */
+  repoPath: string;
+  /** The winning worker's pinned queue. Everything downstream is addressed here. */
+  taskQueue: string;
+  defaultBranch: string;
+}
+
+/** A3 — cut the worktree. This is where the named branch (invariant 1) is established. */
+export interface CreateWorktreeInput {
+  repoPath: string;
+  branch: string;
+  baseRef?: string;
+}
+
+export interface CreateWorktreeResult {
+  workspaceId: string;
+  worktreePath: string;
+  branch: string;
+  baseRef: string;
+}
+
+/** A4 — create + start the container. */
+export interface StartContainerInput {
+  workspaceId: string;
+}
+
+export interface StartContainerResult {
+  containerId: string;
+  containerWorkdir: string;
+}
+
+/** A5 — the explicit "ready" marker. Any failure here is a host or image defect. */
+export interface VerifyWorkspaceInput {
+  workspaceId: string;
+}
+
+export interface VerifyWorkspaceResult {
+  podmanVersion: string;
+  gitVersion: string;
+  agentVersion?: string;
+  /** False is never returned — a mismatch throws. Present so history records the check ran. */
+  uidGidOk: boolean;
+  containerUser: string;
+}
+
+/** D1/D2/D3 — teardown, split purely so a half-finished cleanup shows which third it reached. */
+export interface StopContainerResult {
+  stopped: boolean;
+}
+
+export interface RemoveWorktreeInput {
+  workspaceId: string;
+  /** Keep a worktree holding uncommitted work — usually the only evidence of a failure. */
+  preserveDirty?: boolean;
+}
+
+export interface RemoveWorktreeResult {
+  preservedWorktreePath?: string;
+}
+
 /** Checkpoint carried in Temporal heartbeat details; read back via `info.heartbeatDetails`. */
 export interface AgentCheckpoint {
   sessionId?: string;
