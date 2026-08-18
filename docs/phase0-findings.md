@@ -1,0 +1,357 @@
+# Phase 0 findings — environment and characterization
+
+Evidence gathered on the development machine (Windows 11 Pro 26200) for
+[`temporal-native-migration.md`](temporal-native-migration.md) §12 Phase 0.
+Recorded per §16 rule 3: where a result contradicts the work order it is stated
+here rather than coded around.
+
+Date: 2026-08-18. Tool versions: temporal CLI 1.8.1 (server 1.31.2), podman 5.8.3,
+node v24.18.0, git 2.54.0.windows.1.
+
+---
+
+## 0(a) Local Temporal dev server — PASS
+
+| Step | Result |
+|---|---|
+| `temporal server start-dev --db-filename .temporal/temporal.db` | running; gRPC `localhost:7233`, Web UI `http://localhost:8233` |
+| `sdlc` namespace at 720h retention | created; `describe` reports `WorkflowExecutionRetentionTtl 720h0m0s` |
+| Search attributes `SdlcRepo`/`SdlcBranch`/`SdlcStage` (Keyword), `SdlcIssueNumber` (Int) | all four registered |
+| `connection.ts` local profile | added; profile derived from a loopback `TEMPORAL_ADDRESS` |
+| `npm run check:connection` | `profile : local`, both client and worker paths connect, retention 30 days |
+
+Gate met. `npm run temporal:dev` and `npm run temporal:setup` (idempotent) were added
+so the bootstrap is reproducible after a `.temporal/temporal.db` wipe.
+
+---
+
+## 0(b) Podman mount-visibility drill on Windows paths — file I/O passes, **git fails**
+
+> Superseded as the target configuration by 0(b2), which passes. Kept because it is the
+> evidence that decided §15 decision 2.
+
+Podman 5.8.3 installed on the Windows host; `podman machine` initialized as a WSL2 VM
+and started **rootless**. The VM auto-mounts the Windows drive at `/mnt/c`.
+
+Drill: bind-mount a directory under the real `WORKTREE_ROOT`
+(`…\Desktop\sdlc-harness-claude\worktrees\mountdrill` — a path with spaces, under
+OneDrive), write on the host, read in the container, write in the container, read back
+on the host.
+
+### Result 1 — plain file I/O round-trips in both directions
+
+Both the `C:\…` form and the machine-side `/mnt/c/…` form worked, host→container and
+container→host.
+
+### Result 2 — **`C:\…` paths do not need translating** (contradicts §3.2)
+
+§3.2 states that paths passed to `podman run --volume` "must be machine-side paths, not
+`C:\...` paths", and requires `runtime/podman.ts` to validate this and fail fast. Podman
+5.8.3 translates Windows paths itself; both forms mounted the same directory correctly.
+
+*Consequence:* the fail-fast validation in §3.2/§11 item 12 is not needed to make mounts
+work. A cheap post-create assertion that the mount is non-empty is still worth keeping,
+but it should not reject `C:\…` inputs.
+
+### Result 3 — **git fails on the drvfs mount as a non-root user** (the blocking finding)
+
+| Mount | Container user | `git init` + `git commit` |
+|---|---|---|
+| `/mnt/c/…` (drvfs, Windows path) | root (uid 0) | works |
+| `/mnt/c/…` (drvfs, Windows path) | uid 1000 | **fails** |
+| machine-native ext4 (`/home/user/…`) | uid 1000 | works |
+
+The non-root failure:
+
+```
+error: chmod on /work/.gitconfig.lock failed: Operation not permitted
+error: chmod on /work/gitprobe/.git/config.lock failed: Operation not permitted
+fatal: could not set 'core.filemode' to 'false'
+```
+
+drvfs synthesizes permissions — the mount presents as `0:0` mode `0777` regardless of
+the real owner — and does not support `chmod` from a non-root uid. git requires it.
+
+This is decisive because it strikes two invariants at once:
+
+- **Invariant 1** ("git is the durable store") depends on the agent committing inside
+  the container. On a Windows-path worktree it cannot, unless the container runs as root.
+- **§3.1's rootless-first rationale** and the image's `agent` user (§11 item 8) are the
+  reason to prefer Podman at all. Running the agent as root to dodge the chmod failure
+  would discard the isolation gain the migration is being made for.
+
+### Result 4 — uid/gid alignment is unassertable on drvfs
+
+§11 item 8 and activity A5 (`verifyWorkspace`) assert that the container uid/gid matches
+the bind-mount owner. On drvfs that assertion is vacuous: every file reports `0:0 0777`
+whatever the host owner is. A5's check is meaningful only on a machine-native filesystem
+— another reason the worktree must not live on `/mnt/c`.
+
+### Conclusion — §15 decision 2 resolves to **inside WSL2**
+
+§15 decision 2 said: "**Inside WSL2** if the Phase 0 mount drill shows any friction; the
+drill decides with evidence." The drill showed friction that cannot be configured away
+on the Windows side. `WORKTREE_ROOT` (and the worker that owns it) must live on a
+machine-native Linux filesystem, not under `/mnt/c`.
+
+Acted on: a general-purpose WSL2 distro was stood up (0b1) and the drill was **re-run
+green** in that target configuration (0b2).
+
+### Drill artifact left on disk
+
+`worktrees/mountdrill/` (gitignored) still holds the drill files; removal was declined
+during the session and is safe to delete by hand.
+
+---
+
+## 0(b1) WSL2 environment — built
+
+Acting on the 0(b) conclusion, `Ubuntu-24.04` was installed as a WSL2 distro
+(`wsl --install -d Ubuntu-24.04 --no-launch`) and provisioned:
+
+| Component | Version |
+|---|---|
+| Ubuntu | 24.04.4 LTS, kernel 6.18.33.2-microsoft-standard-WSL2 |
+| podman | 4.9.3 (distro package) |
+| git | 2.43.0 |
+| node / npm | v22.23.2 / 10.9.8 (NodeSource) — matches `.nvmrc` |
+| user | `sdlc`, uid/gid 1000, passwordless sudo, set as WSL default |
+
+Note the podman version split: 5.8.3 on the Windows host, 4.9.3 inside Ubuntu. The
+runtime wrapper must not assume 5.x-only flags, or must pin the binary it targets.
+
+---
+
+## 0(b2) Mount drill re-run on ext4 — PASS, and it fixes the `--user` flag
+
+Same drill, target configuration: worktree at `/home/sdlc/worktrees/mountdrill` on the
+Ubuntu ext4 filesystem, rootless podman 4.9.3, image `docker.io/alpine/git`.
+
+Rootless prerequisites were already in place: `/etc/subuid` and `/etc/subgid` both carry
+`sdlc:100000:65536`, cgroups v2, `podman info` reports `Rootless=true`. (One benign
+warning: `"/" is not a shared mount`.)
+
+| Variant | `git init` + commit | Container identity |
+|---|---|---|
+| A. default | **COMMIT_OK** | `uid=0(root)` — maps to host uid 1000 under rootless |
+| B. `--user 1000:1000` | **fails** — `Permission denied` on every `.git/` path | container uid 1000 maps to subuid **100999**, which does not own the mount |
+| C. `--userns=keep-id` | **COMMIT_OK** | `uid=1000(sdlc)` — the host user, correctly |
+
+Round-trip confirmed: host-written file read in the container, container-written file
+read back on the host, and the host view shows real ownership and modes
+(`-rw-r--r-- 1 1000 1000`) instead of drvfs's synthetic `0:0 0777`. Result 4's complaint
+is resolved — A5's uid/gid assertion is meaningful again on this filesystem.
+
+**Design requirement for §3.3 that the work order does not state.** §3.3 specifies
+`--user` for uid/gid alignment but says nothing about `--userns`. Variant B shows that
+`--user` *alone* is not merely suboptimal under rootless podman — it makes the bind mount
+unwritable, which would fail every commit and therefore every run. `runtime/podman.ts`
+must pair `--user` with **`--userns=keep-id`**, or omit `--user` and rely on the rootless
+root-maps-to-invoking-user default. This is precisely the "rootless Podman shifts the
+arithmetic" case §11 item 8 anticipated, now demonstrated rather than assumed.
+
+Drill artifacts remain at `/home/sdlc/worktrees/mountdrill` inside the distro.
+
+---
+
+## 0(c) Kiro CLI characterization — PARTLY ANSWERED
+
+### The CLI installs on Linux, not Windows
+
+§4.1's "native Windows support since CLI 2.0" is **false for the CLI's own installer**.
+`https://cli.kiro.dev/install` (fetched and read, 588 lines) accepts only Darwin and
+Linux:
+
+```sh
+case "$(uname -s)" in
+    Darwin) os="darwin" ;;
+    Linux)  os="linux" ;;
+    *) error "Unsupported operating system: $(uname -s)" ;;
+esac
+```
+
+Published artifacts are `…-linux.zip`, `…-linux-musl.zip` and a macOS bundle. winget's
+`Amazon.Kiro` is the IDE, not the CLI. Inside Ubuntu the installer succeeded
+(`bash install.sh --force`), producing **kiro-cli 2.18.1** at `~/.local/bin/` as three
+binaries: `kiro-cli` (114 MB), `kiro-cli-chat` (703 MB), `kiro-cli-term` (87 MB).
+
+This is the second independent reason the dev loop belongs in WSL2.
+
+### §4.1's flag table — verified against `kiro-cli chat --help`
+
+| §4.1 flag | Real CLI 2.18.1 | Note |
+|---|---|---|
+| `--no-interactive` | confirmed | "run without expecting user input" |
+| `--trust-all-tools` | confirmed | also `-a` |
+| `--resume-id <SESSION_ID>` | confirmed | |
+| `--list-sessions` | confirmed | also `-l` |
+| `--require-mcp-startup` | confirmed | help text states **exit code 3** verbatim, as §4.1 predicted |
+| `--agent <name>` | confirmed | |
+| `--effort <level>` | confirmed | low, medium, high, xhigh, max |
+| `--trust-tools=<names>` | confirmed | but the tool names are `fs_read,fs_write`, not §4.1's `read,grep` |
+
+### Undocumented-in-§4.1 surface that matters
+
+- **`-f/--format plain\|json\|json-pretty`** for `--list-sessions`. Machine-readable
+  session discovery — this is what `findKiroSessionOnHost` (§8.3, activity B2) should
+  use instead of diffing human output.
+- **`--list-sessions` lists sessions "for the current directory".** Sessions are keyed
+  by cwd, so **§11 item 4's path-sensitivity risk is real, not hypothetical**: moving a
+  worktree invalidates resume unless the store is rewritten.
+- **Two session stores** — `--session-source <v1|v2>`, plus `--delete-session`. Capture
+  and restore (§8.3) must know which store it is handling.
+- `--model <MODEL>` — where `AGENT_MODEL` maps.
+- `--agent-engine <v1|v2|v3>`, `--v3`, `--mode <default|spec>` — engine selection.
+- **`--cloud`** runs the session "in a cloud sandbox". This directly contradicts the
+  project's isolation model (the agent must run in *our* container on *our* worktree) and
+  must be explicitly never set.
+- State directory is `~/.kiro`.
+
+### The blocking finding: auth is SSO device-code, and failure is a hang
+
+§4.1 assumes `KIRO_API_KEY` env-var auth. In practice an unauthenticated
+`kiro-cli chat --list-sessions` — a read-only command — **starts an interactive AWS SSO
+device-code login and blocks indefinitely**:
+
+```
+Confirm the following code in the browser
+Code: RNDC-KCJT
+Open this URL: https://view.awsapps.com/start/#/device?user_code=RNDC-KCJT
+▰▰▰▱▱▱▱ Logging in...
+```
+
+It did not exit, did not detect the absent TTY, and had to be killed. **This is the worst
+possible failure shape for an activity:** a missing credential would not raise
+`AuthError`, it would consume `invokeAgent`'s 4h `startToCloseTimeout` while heartbeating
+nothing, presenting as a wedged run. Two requirements fall out:
+
+1. `runtime/agents/kiro.ts` must **pre-flight credentials** and fail fast, non-retryably,
+   before spawning the agent — never rely on the CLI to reject an unauthenticated run.
+2. The idle watchdog (§11 item 3) must cover the *pre-first-line* window, not just gaps
+   between lines. The hang above produced continuous spinner output on stdout, so a naive
+   "any output resets the timer" watchdog would treat this hang as healthy activity —
+   a heartbeat must require *meaningful* lines, not bytes.
+
+### Still unanswered (need an authenticated run)
+
+§4.2 items 1 (stream vs buffered), 4 (completion-token behaviour) and 5 (usage
+accounting) cannot be answered without a `KIRO_API_KEY`-tier subscription or an SSO
+login. `test/fixtures/kiro/` remains empty; no real headless transcript has been captured.
+
+---
+
+## Dummy Kiro CLI (development stand-in — NOT evidence)
+
+`scripts/dummy-kiro.mjs` emulates the headless surface so `runtime/agents/kiro.ts` can be
+built and tested before real fixtures exist. It is explicitly **not** characterization
+evidence and must never be committed under `test/fixtures/kiro/` as if it were.
+
+Where §4.2 asks an open question the stub refuses to pick an answer and simulates **both**
+branches, so the runtime is forced to handle either:
+
+| Env var | Simulates |
+|---|---|
+| `DUMMY_KIRO_MODE=stream\|buffer` | §4.2 item 1 / §11 item 13 — per-line output vs nothing until exit |
+| `DUMMY_KIRO_SILENT_MS` | dead air before first output — idle-watchdog and the hang shape above |
+| `DUMMY_KIRO_COMPLETE`, `DUMMY_KIRO_REPORT`, `DUMMY_KIRO_TAG` | completion token and tagged-report extraction |
+| `DUMMY_KIRO_NOISE` | §11 item 14 — non-agent chatter interleaved in stdout |
+| `DUMMY_KIRO_FAIL=mcp` | `--require-mcp-startup` exit 3 |
+| `DUMMY_KIRO_EXIT`, `DUMMY_KIRO_TOUCH` | arbitrary exit codes; a real file change to commit |
+
+Verified working: `--version`; streamed and buffered runs; prompt via argv **and** via
+stdin; `--resume-id` accumulating a second turn into an existing session
+(`turns=2 | fix the failing test -> second turn`); `--list-sessions`; MCP failure exiting 3.
+
+---
+
+## Phase 1 — found by running it (not predicted by the work order)
+
+Three defects that only a real run surfaced. All three are fixed; each is
+recorded because the reasoning that missed them is reusable.
+
+### P1-a. `podman exec` rejects the `--` separator
+
+§3.3 and findings 28/29 push argv-form exec, and the natural way to write it is
+`podman exec <id> -- <argv>`. `docker exec` tolerates that; **podman 4.9.3 does
+not** — it forwards `--` to the OCI runtime as the executable:
+
+```
+Error: crun: executable file `--` not found in $PATH
+```
+
+Podman stops parsing its own flags at the container argument, so the separator is
+both unnecessary and fatal. Symptom was A5 failing with "git is not available
+inside the workspace container" — the exec never ran at all.
+
+### P1-b. A bind-mounted worktree is not a usable git repository
+
+The blocking one. A linked worktree's `.git` is a **file**:
+
+```
+gitdir: /home/sdlc/demo-repo/.git/worktrees/probe
+```
+
+— an absolute HOST path. Mount only the worktree and every git command inside
+the container fails with `fatal: not a git repository`, while `git --version`
+succeeds. The fix is to mount the parent clone's `.git` at the **same absolute
+path** inside the container (git resolves the pointer verbatim, so a tidier
+mount point does not work), read-write because commits write objects into
+`.git/objects` and refs under `.git/worktrees/<id>`.
+
+This is not cosmetic: without it the agent can edit files but cannot commit,
+which is exactly the state invariant 1 forbids. Sandcastle did this silently,
+and §8.4's parity inventory does not mention it — the clearest example so far of
+"what Sandcastle silently does for us must not be silently lost" (§1).
+
+Verified end-to-end: a commit made inside the container is visible on the host
+branch.
+
+`verifyWorkspace` (A5) now resolves `HEAD` rather than only checking that git
+exists, so this class of failure is caught at the ready-marker instead of
+half-way through a run.
+
+### P1-c. Provisioning failures leak the container
+
+`withWorkspace` provisions BEFORE entering the `try/finally` that owns teardown
+(§7.1's sequence, followed literally). So a failure in A4 or A5 skips D1-D3
+entirely and leaves the container running — observed after the P1-a failure.
+
+Bounded rather than unbounded: the next worker's label-based reaper collects it
+(that is the mechanism working as designed). Still, teardown should cover a
+partially-provisioned workspace. **Not fixed in this phase** — the fix changes
+`withWorkspace`'s structure, which §7.1 specifies, so it wants a decision rather
+than a quiet edit.
+
+---
+
+## Summary of deviations to fold into the work order
+
+1. §3.2 / §11 item 12 — `C:\…` volume paths work; the fail-fast path-translation
+   validation is unnecessary as specified.
+2. §3.2 — the real Windows blocker is not path visibility but **drvfs `chmod`**, which
+   breaks git for any non-root container user.
+3. §4.1 — "native Windows support since CLI 2.0" is not true of the CLI's own installer;
+   Kiro CLI is Linux/macOS only.
+4. §15 decision 2 — now decided by evidence: **WSL2**.
+5. §4.1 — auth is **AWS SSO device-code**, not a `KIRO_API_KEY` env var, and an
+   unauthenticated run **hangs on an interactive prompt** instead of failing. Add a
+   non-retryable credential pre-flight to `runtime/agents/kiro.ts`, and require the idle
+   watchdog to key on meaningful lines rather than raw bytes (a spinner is not progress).
+6. §11 item 4 — confirmed real, not hypothetical: `--list-sessions` is scoped to the
+   current directory, so the session store is cwd-keyed.
+7. §8.3 — there are **two** session stores (`--session-source v1|v2`); capture/restore
+   must say which. `--list-sessions --format json` is the supported discovery path.
+8. §4.1 — `--trust-tools` names are `fs_read,fs_write`-style, not `read,grep`.
+9. New — `--cloud` runs the session in Kiro's own cloud sandbox, which would move
+   execution off our worktree entirely. It must never be set.
+10. New — podman is 5.8.3 on the Windows host but 4.9.3 inside Ubuntu; do not assume
+    5.x-only flags.
+11. New, and load-bearing — §3.3's `--user` must be paired with **`--userns=keep-id`**
+    under rootless podman. Without it the bind mount is unwritable and every commit fails
+    (0b2 variant B).
+12. §3.3 / findings 28-29 — argv-form exec must NOT use a `--` separator on podman (P1-a).
+13. §3.3 / §8.4 — the container needs the parent clone's `.git` mounted at its own
+    absolute path, or the worktree is not a git repository inside the container (P1-b).
+    §8.4's parity inventory should name this explicitly.
+14. §7.1 — the provisioning chain sits outside `withWorkspace`'s teardown scope, so an
+    A4/A5 failure leaks the container until the reaper runs (P1-c, open).
