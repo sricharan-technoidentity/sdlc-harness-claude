@@ -14,8 +14,6 @@ import type {
   IterationResult,
   ProvisionWorkspaceInput,
   PublishResult,
-  RunAgentInput,
-  RunAgentResult,
   RunIterationInput,
 } from '#lib/types';
 
@@ -91,14 +89,8 @@ export interface PinnedWorkspace {
   workspaceId: string;
   branch: string;
   taskQueue: string;
-  /** One pass of the loop: B1 -> B4 today, B1 -> B7 after phase 3. */
+  /** One pass of the loop: B1 -> B2 -> (B3)? -> B4 -> B5 -> B6? -> B7. */
   runIteration(input: RunIterationInput): Promise<IterationResult>;
-  /**
-   * SUPERSEDED by runIteration. Still routed to the Sandcastle-backed activity
-   * so a workspace provisioned the old way keeps working during phases 2-3
-   * (migration doc §12 rollback posture). Removed at phase 4.
-   */
-  runAgent(input: Omit<RunAgentInput, 'workspaceId'>): Promise<RunAgentResult>;
   exec(command: string): Promise<ExecResult>;
   publish(input: { title: string; body?: string }): Promise<PublishResult>;
 }
@@ -221,26 +213,124 @@ async function runBody<T>(
         iteration: input.iteration,
       });
 
+      // B2. Whether the conversation can be continued is now a decision in
+      // history, not a log line inside the agent activity.
+      const resume = await pinned.resolveResumeSession({
+        workspaceId: handle.workspaceId,
+        requestedSessionId: input.resumeSession,
+      });
+
+      // B3. Only when there is something to restore. A store that turns out not
+      // to be here is not a failure — it means this run starts fresh, which is
+      // the same outcome B2 would have produced had it known.
+      let sessionId = resume.sessionId;
+      if (sessionId) {
+        try {
+          await pinned.restoreSession({ workspaceId: handle.workspaceId, sessionId });
+        } catch (error) {
+          log.warn('Session restore failed; continuing with a fresh conversation.', {
+            sessionId,
+            error: String(error),
+          });
+          sessionId = undefined;
+        }
+      }
+
       const run = await agent.invokeAgent({
         workspaceId: handle.workspaceId,
         promptPath: prompt.promptPath,
-        sessionId: input.resumeSession,
+        sessionId,
         idleTimeoutSeconds: input.idleTimeoutSeconds,
         iteration: input.iteration,
       });
 
+      // B5. Take the store out before teardown destroys the container. A miss
+      // costs the next attempt some context and nothing else.
+      const captured = await pinned.captureSession({
+        workspaceId: handle.workspaceId,
+        expectedSessionId: run.sessionId,
+      });
+
+      // B6. Only when the caller asked for typed output.
+      //
+      // A failed extraction does NOT fail the iteration. The agent may have
+      // done the work and simply not formatted its report — and the test gate,
+      // not the report, is what decides whether the work was good. Losing the
+      // narration is worth strictly less than discarding the commits, so this
+      // degrades to no report and lets the caller's loop decide.
+      let output: unknown;
+      if (input.output) {
+        try {
+          const report = await pinned.extractReport({
+            logPath: run.logPath,
+            tag: input.output.tag,
+            schemaName: input.output.schemaName,
+          });
+          output = report.output;
+        } catch (error) {
+          log.warn('Report extraction failed; continuing without a structured report.', {
+            iteration: input.iteration,
+            logPath: run.logPath,
+            error: String(error),
+          });
+        }
+      }
+
+      // B7. What actually landed on the branch — the durable half of the run.
+      const commits = await pinned.collectCommits({ workspaceId: handle.workspaceId });
+
       return {
         exitCode: run.exitCode,
-        sessionId: run.sessionId,
+        // Prefer the CAPTURED id: it is the one that has a store on this worker
+        // and can therefore actually be resumed next pass.
+        sessionId: captured.sessionId ?? run.sessionId,
         completionSignal: run.completionSignal,
         logPath: run.logPath,
         promptBytes: prompt.promptBytes,
+        resumeSource: resume.source,
+        output,
+        commitShas: commits.commitShas,
+        baseRef: commits.baseRef,
       };
     },
 
-    runAgent: (input) => pinned.runAgent({ ...input, workspaceId: handle.workspaceId }),
     exec: (command) => pinned.execInSandbox({ workspaceId: handle.workspaceId, command }),
-    publish: (input) => pinned.publishBranch({ ...input, workspaceId: handle.workspaceId }),
+
+    /**
+     * C1 -> C4, composed. The old single `mode` falls out of C2's answer.
+     *
+     * Local mode is not a degraded path — it is the normal one for a repo with
+     * no remote, where the commits are already in the repository the operator
+     * is looking at. Nothing to push, nothing to open.
+     */
+    async publish(input) {
+      const base = await pinned.detectPublishBase(handle.workspaceId);
+      const remote = await pinned.checkRemote(handle.workspaceId);
+
+      if (!remote.hasRemote) {
+        log.info('No remote; the commits are already on the branch in the local repo.', {
+          branch: handle.branch,
+          commits: base.commitShas.length,
+        });
+        return { branch: handle.branch, mode: 'local' as const, commitShas: base.commitShas };
+      }
+
+      await pinned.pushBranch(handle.workspaceId);
+
+      if (!remote.isGitHub) {
+        log.info('Remote is not GitHub; branch pushed, PR skipped.', { branch: handle.branch });
+        return { branch: handle.branch, mode: 'local' as const, commitShas: base.commitShas };
+      }
+
+      const pr = await pinned.openPullRequest({ ...input, workspaceId: handle.workspaceId });
+      return {
+        branch: handle.branch,
+        mode: 'github' as const,
+        prUrl: pr.prUrl,
+        prNumber: pr.prNumber,
+        commitShas: base.commitShas,
+      };
+    },
   };
 
   try {
