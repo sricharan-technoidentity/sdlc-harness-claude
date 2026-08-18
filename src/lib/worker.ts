@@ -15,7 +15,7 @@ import path from 'node:path';
 import { uniqueTaskQueue } from '#lib/affinity';
 import { createActivities } from '#lib/activities';
 import * as registry from '#lib/registry';
-import { initOwnership, reapOrphans } from '#lib/reaper';
+import { reapOrphans } from '#lib/reaper';
 
 /**
  * What SIGTERM means to a worker holding live sandboxes.
@@ -97,9 +97,11 @@ export async function createSandcastleWorkers(
   const logRoot = path.resolve(options.logRoot ?? process.env.AGENT_LOG_ROOT ?? './logs');
 
   // Before serving anything: collect containers left behind by workers that
-  // died without cleaning up. Only pids that are demonstrably gone are touched,
-  // so a live sibling on this host is unaffected.
-  initOwnership(logRoot);
+  // died without cleaning up. Ownership is now a container LABEL rather than a
+  // pid-keyed file on disk, so this is a query against podman's own storage
+  // (findings 15/16). Runs at startup, before this worker has created anything
+  // of its own, so every sdlc container carrying a foreign owner id is an
+  // orphan by construction.
   const reaped = await reapOrphans();
   if (reaped > 0) console.log(`[worker] reaped ${reaped} orphaned container(s) from dead workers.`);
 
@@ -126,6 +128,25 @@ export async function createSandcastleWorkers(
       }),
     repoRoot: path.resolve(options.repoRoot ?? process.env.WORKTREE_ROOT ?? './worktrees'),
     logRoot,
+
+    // First-party runtime (migration phase 1). Same secrets boundary as the
+    // docker() provider above: these reach the container's environment and
+    // nowhere else — never a prompt, never an activity result, never a payload.
+    image: process.env.AGENT_IMAGE ?? process.env.SANDCASTLE_IMAGE ?? 'sdlc-agent:latest',
+    containerEnv: {
+      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+      KIRO_API_KEY: process.env.KIRO_API_KEY,
+      GH_TOKEN: process.env.GH_TOKEN,
+    },
+    // Rootless podman maps a bare --user through a user namespace onto a subuid
+    // that owns nothing in the bind mount, so the container must run as the
+    // HOST uid with --userns=keep-id (docs/phase0-findings.md 0b2). On Windows
+    // there is no meaningful host uid, and the mount is unusable for git
+    // anyway — runtime/podman.ts rejects that configuration explicitly.
+    containerUser:
+      process.getuid && process.getgid
+        ? { uid: process.getuid(), gid: process.getgid() }
+        : undefined,
   });
 
   const drain = options.drain ?? drainPolicy();

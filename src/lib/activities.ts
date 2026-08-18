@@ -16,42 +16,322 @@ import {
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { uniqueTaskQueue } from '#lib/affinity';
+import { bootId, uniqueTaskQueue } from '#lib/affinity';
 import { sandboxLost, toApplicationFailure } from '#lib/errors';
 import { extractTagged } from '#lib/output';
 import * as registry from '#lib/registry';
 import { ensureRepo } from '#lib/repo';
 import { resolveSchema } from '#lib/schemas';
+import * as podman from '#lib/runtime/podman';
+import * as worktree from '#lib/runtime/worktree';
+import * as provision from '#lib/runtime/provision';
+import type { SandboxHandle } from '#lib/runtime/provision';
 import { EXEC_TAIL_BYTES, MAX_ACTIVITY_RESULT_BYTES } from '#lib/types';
 import type {
   AgentCheckpoint,
+  CreateWorktreeInput,
+  CreateWorktreeResult,
   ExecInput,
   ExecResult,
+  PrepareRepoInput,
+  PrepareRepoResult,
   ProvisionWorkspaceInput,
   PublishInput,
   PublishResult,
+  RemoveWorktreeInput,
+  RemoveWorktreeResult,
   RunAgentInput,
   RunAgentResult,
+  StartContainerInput,
+  StartContainerResult,
+  StopContainerResult,
+  VerifyWorkspaceInput,
+  VerifyWorkspaceResult,
   WorkspaceHandle,
 } from '#lib/types';
 
 export interface ActivityDeps {
-  /** Sandbox provider — `docker()` in production, a fake in tests. */
+  /** Sandbox provider — `docker()` in production, a fake in tests. Legacy agent path only. */
   sandbox: SandboxProvider;
-  /** Coding agent — `claudeCode(model)` by default. */
+  /** Coding agent — `claudeCode(model)` by default. Legacy agent path only. */
   agent: AgentProvider;
-  /** Where host clones live. Worktrees are cut under each clone's .sandcastle/. */
+  /** Where host clones live. */
   repoRoot: string;
   /** Where agent logs are written. Full transcripts stay here (invariant 3). */
   logRoot: string;
+  /** Where worktrees are cut. Must be a Linux-native filesystem — see runtime/podman.ts. */
+  worktreeRoot?: string;
+  /** Agent container image. */
+  image?: string;
+  /** Injected into the container and nowhere else. Never enters a payload. */
+  containerEnv?: Record<string, string | undefined>;
+  /** Host uid/gid the worktree is owned by. Paired with --userns=keep-id. */
+  containerUser?: { uid: number; gid: number };
+  network?: string;
+  cpus?: string;
+}
+
+/**
+ * §13 rule 1: one structured start line and one end line per activity.
+ *
+ * References only — ids, paths, counts, shas. The worker log is not exempt from
+ * invariant 3 by courtesy; it is merely not in event history.
+ */
+async function traced<T>(
+  name: string,
+  fields: Record<string, unknown>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const started = Date.now();
+  const rendered = Object.entries(fields)
+    .filter(([, value]) => value !== undefined)
+    .map(([key, value]) => `${key}=${value}`)
+    .join(' ');
+  console.log(`[${name}] ${rendered}`);
+  try {
+    const result = await fn();
+    console.log(`[${name}] ok durationMs=${Date.now() - started}`);
+    return result;
+  } catch (error) {
+    console.log(`[${name}] fail durationMs=${Date.now() - started}`);
+    throw error;
+  }
+}
+
+/** Pinned activities all start the same way: find the workspace or declare it lost. */
+function requireWorkspace(workspaceId: string) {
+  const entry = registry.lookup(workspaceId);
+  if (!entry) throw sandboxLost(workspaceId, uniqueTaskQueue());
+  return entry;
 }
 
 export function createActivities(deps: ActivityDeps) {
+  const worktreeRoot = deps.worktreeRoot ?? path.join(deps.repoRoot, '.worktrees');
+  const image = deps.image ?? process.env.AGENT_IMAGE ?? process.env.SANDCASTLE_IMAGE ?? 'sdlc-agent:latest';
+
+  /**
+   * Run a shell command in a workspace, whichever runtime owns it.
+   *
+   * During phases 1-3 both exist: workspaces built by A3/A4 run on our podman
+   * runtime, and workspaces built by the legacy `provisionWorkspace` still run
+   * on Sandcastle. Callers should not care, so the difference is resolved here
+   * rather than at each call site. Phase 4 deletes the second branch.
+   *
+   * Shell form is used deliberately: these commands come from pipeline authors
+   * (`npm test`, `git push … 2>&1`) and rely on redirection.
+   */
+  const workspaceExec = async (
+    entry: { handle: SandboxHandle; legacySandbox?: { exec: Function } },
+    command: string,
+    options: { logPath?: string; onLine?: (line: string) => void; signal?: AbortSignal } = {},
+  ): Promise<{ exitCode: number; stdout: string }> => {
+    if (entry.legacySandbox) {
+      const lines: string[] = [];
+      const result = await entry.legacySandbox.exec(command, {
+        onLine: (line: string) => {
+          lines.push(line);
+          options.onLine?.(line);
+        },
+      });
+      const combined = lines.length > 0 ? lines.join('\n') : (result.stdout ?? '');
+      if (options.logPath) await writeLog(options.logPath, combined);
+      return { exitCode: result.exitCode, stdout: combined };
+    }
+
+    const result = await provision.execInWorkspace(entry.handle, command, {
+      shell: true,
+      logPath: options.logPath,
+      onLine: options.onLine,
+      signal: options.signal,
+    });
+    return { exitCode: result.exitCode, stdout: result.tail };
+  };
+
   return {
     /** Round-trip probe. Reports which worker served it — the thing affinity pins. */
     async ping(label: string): Promise<string> {
       const { taskQueue, attempt } = Context.current().info;
       return `${label} from ${uniqueTaskQueue()} (queue: ${taskQueue}, attempt ${attempt})`;
+    },
+
+    /* ------------------------------------------------------------------ *
+     * A2-A5 — the granular provisioning chain (§6.1).
+     *
+     * Four events in history instead of one opaque provisionWorkspace, so a
+     * failure names the step that failed: clone, worktree, container, verify.
+     * ------------------------------------------------------------------ */
+
+    /**
+     * A2. SHARED queue: any live worker may serve it. That is precisely how a
+     * workflow finds a healthy host after losing the previous one — whichever
+     * worker wins this owns everything downstream, and says so by returning its
+     * own pinned queue.
+     */
+    async prepareRepo(input: PrepareRepoInput): Promise<PrepareRepoResult> {
+      const ctx = Context.current();
+      return traced('prepareRepo', { repoUrl: input.repoUrl }, async () => {
+        try {
+          const repoPath = await ensureRepo({
+            repoUrl: input.repoUrl,
+            repoRoot: deps.repoRoot,
+            onProgress: (stage) => ctx.heartbeat({ stage }),
+          });
+          const defaultBranch = await worktree.detectBaseRef(repoPath);
+
+          const payload: PrepareRepoResult = {
+            repoPath,
+            taskQueue: uniqueTaskQueue(),
+            defaultBranch,
+          };
+          assertPayloadSize(payload, 'prepareRepo');
+          return payload;
+        } catch (error) {
+          toApplicationFailure(error, { repoUrl: input.repoUrl });
+        }
+      });
+    },
+
+    /** A3. Cut the worktree on a named branch — where invariant 1 is established. */
+    async createWorktree(input: CreateWorktreeInput): Promise<CreateWorktreeResult> {
+      const ctx = Context.current();
+      const workspaceId = randomUUID();
+      return traced('createWorktree', { workspaceId, branch: input.branch }, async () => {
+        try {
+          ctx.heartbeat({ stage: 'worktree' });
+          const info = await worktree.createWorktree({
+            repoPath: input.repoPath,
+            worktreeRoot,
+            workspaceId,
+            branch: input.branch,
+            baseRef: input.baseRef,
+          });
+
+          const handle: SandboxHandle = {
+            workspaceId,
+            branch: info.branch,
+            baseRef: info.baseRef,
+            repoPath: input.repoPath,
+            worktreePath: info.worktreePath,
+          };
+          // Registered in `provisioning` state: it exists but is not usable
+          // until A4/A5, and the idle sweeper must not collect it meanwhile.
+          registry.register(handle);
+
+          const payload: CreateWorktreeResult = {
+            workspaceId,
+            worktreePath: info.worktreePath,
+            branch: info.branch,
+            baseRef: info.baseRef,
+          };
+          assertPayloadSize(payload, 'createWorktree');
+          return payload;
+        } catch (error) {
+          toApplicationFailure(error, { workspaceId, branch: input.branch });
+        }
+      });
+    },
+
+    /** A4. Create then start the container. Pinned — the worktree is on this disk. */
+    async startContainer(input: StartContainerInput): Promise<StartContainerResult> {
+      const ctx = Context.current();
+      const entry = requireWorkspace(input.workspaceId);
+      return traced('startContainer', { workspaceId: input.workspaceId, image }, async () => {
+        try {
+          ctx.heartbeat({ stage: 'create' });
+          const result = await provision.startContainer(entry.handle, {
+            image,
+            ownerId: bootId(),
+            env: deps.containerEnv,
+            user: deps.containerUser,
+            network: deps.network,
+            cpus: deps.cpus,
+          });
+          ctx.heartbeat({ stage: 'wait-ready' });
+
+          assertPayloadSize(result, 'startContainer');
+          return result;
+        } catch (error) {
+          toApplicationFailure(error, { workspaceId: input.workspaceId, branch: entry.handle.branch });
+        }
+      });
+    },
+
+    /**
+     * A5. The explicit "ready" marker in history.
+     *
+     * Any failure here is a host or image defect, so all of them are
+     * non-retryable: three attempts against a broken image produce the same
+     * answer three times.
+     */
+    async verifyWorkspace(input: VerifyWorkspaceInput): Promise<VerifyWorkspaceResult> {
+      const entry = requireWorkspace(input.workspaceId);
+      return traced('verifyWorkspace', { workspaceId: input.workspaceId }, async () => {
+        try {
+          const result = await provision.verifyWorkspace(entry.handle);
+          registry.setState(input.workspaceId, 'ready');
+          assertPayloadSize(result, 'verifyWorkspace');
+          return result;
+        } catch (error) {
+          toApplicationFailure(error, { workspaceId: input.workspaceId, branch: entry.handle.branch });
+        }
+      });
+    },
+
+    /* ------------------------------------------------------------------ *
+     * D1-D3 — teardown (§6.4).
+     *
+     * Semantics are unchanged and must stay so: these run in a non-cancellable
+     * scope and NEVER fail the workflow. The three-way split exists purely so a
+     * teardown that half-ran shows which third it reached.
+     * ------------------------------------------------------------------ */
+
+    /** D1. Idempotent; already-gone is success. */
+    async stopContainer(workspaceId: string): Promise<StopContainerResult> {
+      return traced('stopContainer', { workspaceId }, async () => {
+        const entry = registry.lookup(workspaceId);
+        if (!entry?.handle.containerId) return { stopped: false };
+        registry.setState(workspaceId, 'closing');
+        try {
+          await podman.removeContainer(entry.handle.containerId);
+          return { stopped: true };
+        } catch (error) {
+          console.error(`[stopContainer] ${workspaceId} failed:`, error);
+          return { stopped: false };
+        }
+      });
+    },
+
+    /** D2. Dirty-worktree preservation is the point — see runtime/worktree.ts. */
+    async removeWorktree(input: RemoveWorktreeInput): Promise<RemoveWorktreeResult> {
+      return traced('removeWorktree', { workspaceId: input.workspaceId }, async () => {
+        const entry = registry.lookup(input.workspaceId);
+        if (!entry) return {};
+        try {
+          const result = await worktree.removeWorktree(
+            entry.handle.repoPath,
+            entry.handle.worktreePath,
+            { preserveDirty: input.preserveDirty ?? true },
+          );
+          if (result.preservedWorktreePath) {
+            // Uncommitted changes survived; worth knowing when debugging.
+            console.warn(
+              `[removeWorktree] ${input.workspaceId} preserved worktree at ${result.preservedWorktreePath}`,
+            );
+          }
+          assertPayloadSize(result, 'removeWorktree');
+          return result;
+        } catch (error) {
+          console.error(`[removeWorktree] ${input.workspaceId} failed:`, error);
+          return {};
+        }
+      });
+    },
+
+    /** D3. Registry removal as its own event — closes the trace A3 opened. */
+    async unregisterWorkspace(workspaceId: string): Promise<void> {
+      await traced('unregisterWorkspace', { workspaceId }, async () => {
+        registry.unregister(workspaceId);
+      });
     },
 
     /**
@@ -60,6 +340,10 @@ export function createActivities(deps: ActivityDeps) {
      *
      * Returns the unique queue of whichever worker won, and the workflow pins
      * everything downstream to it.
+     *
+     * SUPERSEDED by A2-A5 above, which `withWorkspace` now uses. Kept for the
+     * un-migrated agent path and as the Phase 1-3 rollback (migration doc §12);
+     * Phase 4 deletes it with the Sandcastle dependency.
      */
     async provisionWorkspace(input: ProvisionWorkspaceInput): Promise<WorkspaceHandle> {
       const ctx = Context.current();
@@ -82,7 +366,17 @@ export function createActivities(deps: ActivityDeps) {
         });
 
         const workspaceId = randomUUID();
-        registry.register(workspaceId, { sandbox, branch: sandbox.branch, repoPath });
+        registry.register(
+          {
+            workspaceId,
+            branch: sandbox.branch,
+            baseRef: input.baseRef ?? 'HEAD',
+            repoPath,
+            worktreePath: sandbox.worktreePath,
+          },
+          sandbox,
+        );
+        registry.setState(workspaceId, 'ready');
 
         console.log(`[provision] ${workspaceId} on ${sandbox.branch} (${sandbox.worktreePath})`);
 
@@ -95,7 +389,7 @@ export function createActivities(deps: ActivityDeps) {
     /** Pinned. Idempotent: tearing down an unknown workspace is a no-op, not an error. */
     async teardownWorkspace(workspaceId: string): Promise<void> {
       try {
-        const { preservedWorktreePath } = await registry.remove(workspaceId);
+        const { preservedWorktreePath } = await registry.teardown(workspaceId);
         if (preservedWorktreePath) {
           // Uncommitted changes survived; worth knowing when debugging a failure.
           console.warn(`[teardown] ${workspaceId} preserved worktree at ${preservedWorktreePath}`);
@@ -124,20 +418,19 @@ export function createActivities(deps: ActivityDeps) {
       await mkdir(deps.logRoot, { recursive: true });
 
       try {
-        const lines: string[] = [];
-        const result = await entry.sandbox.exec(input.command, {
-          onLine: (line) => {
-            lines.push(line);
-            ctx.heartbeat({ stage: 'exec', lines: lines.length });
+        let seen = 0;
+        const result = await workspaceExec(entry, input.command, {
+          logPath,
+          signal: ctx.cancellationSignal,
+          onLine: () => {
+            seen += 1;
+            ctx.heartbeat({ stage: 'exec', lines: seen });
           },
         });
 
-        const combined = lines.join('\n');
-        await writeLog(logPath, combined);
-
         return {
           exitCode: result.exitCode,
-          tail: tail(combined, EXEC_TAIL_BYTES),
+          tail: tail(result.stdout, EXEC_TAIL_BYTES),
           logPath,
         };
       } catch (error) {
@@ -214,8 +507,23 @@ export function createActivities(deps: ActivityDeps) {
         updatedAt: Date.now(),
       };
 
+      // Phase 1 migrated provisioning and teardown, not the agent (migration
+      // doc §12). A workspace built by A3/A4 has no Sandcastle sandbox to run
+      // an agent in, and shimming one would provision a second worktree behind
+      // the workflow's back. Fail loudly instead — Phase 2 replaces this whole
+      // activity with B1/B4 on the first-party runtime.
+      if (!entry.legacySandbox) {
+        throw Object.assign(
+          new Error(
+            `Workspace ${input.workspaceId} runs on the first-party runtime, which has no agent ` +
+              `yet (migration phase 2). Use provisionWorkspace for agent runs until then.`,
+          ),
+          { name: 'ConfigDirError' }, // non-retryable: retrying cannot supply an agent
+        );
+      }
+
       try {
-        const result = await entry.sandbox.run({
+        const result = await entry.legacySandbox.run({
           agent: deps.agent,
           promptFile: input.promptFile,
           promptArgs: input.promptArgs,
@@ -267,7 +575,7 @@ export function createActivities(deps: ActivityDeps) {
       } catch (error) {
         toApplicationFailure(error, {
           workspaceId: input.workspaceId,
-          branch: entry.branch,
+          branch: entry.handle.branch,
           logPath,
           // Carried so the retry can resume even though this attempt failed.
           sessionId: checkpoint.sessionId,
@@ -296,8 +604,8 @@ export function createActivities(deps: ActivityDeps) {
 
         // Commits the agent added on top of the branch point. Falls back to the
         // repo's default branch when there is no remote to compare against.
-        const base = await detectBaseRef(entry.sandbox);
-        const log = await entry.sandbox.exec(`git log --format=%H ${base}..HEAD`);
+        const base = await detectBaseRef((cmd) => workspaceExec(entry, cmd));
+        const log = await workspaceExec(entry, `git log --format=%H ${base}..HEAD`);
         const commitShas = log.stdout
           .split('\n')
           .map((s) => s.trim())
@@ -308,16 +616,16 @@ export function createActivities(deps: ActivityDeps) {
         // already in the repo the operator is looking at — there is nothing to
         // push, and attempting it fails with "'origin' does not appear to be a
         // git repository".
-        const origin = await entry.sandbox.exec('git remote get-url origin 2>/dev/null');
+        const origin = await workspaceExec(entry, 'git remote get-url origin 2>/dev/null');
         if (origin.exitCode !== 0) {
           console.log(
-            `[publish] no remote — ${commitShas.length} commit(s) already on ${entry.branch} in the local repo`,
+            `[publish] no remote — ${commitShas.length} commit(s) already on ${entry.handle.branch} in the local repo`,
           );
-          return { branch: entry.branch, mode: 'local', commitShas };
+          return { branch: entry.handle.branch, mode: 'local', commitShas };
         }
 
         ctx.heartbeat({ stage: 'pushing' });
-        const push = await entry.sandbox.exec(`git push -u origin ${entry.branch} 2>&1`);
+        const push = await workspaceExec(entry, `git push -u origin ${entry.handle.branch} 2>&1`);
         if (push.exitCode !== 0) {
           const output = tail(push.stdout, 500);
           // A push can fail transiently (network, remote hiccup) or permanently
@@ -335,17 +643,18 @@ export function createActivities(deps: ActivityDeps) {
 
         // A remote is not necessarily GitHub — it may be GitLab, CodeCommit, or
         // a bare repo on disk. Only open a PR when `gh` can resolve it.
-        const remote = await entry.sandbox.exec('gh repo view --json nameWithOwner 2>/dev/null');
+        const remote = await workspaceExec(entry, 'gh repo view --json nameWithOwner 2>/dev/null');
         if (remote.exitCode !== 0) {
-          console.log(`[publish] remote is not GitHub — branch ${entry.branch} pushed, PR skipped`);
-          return { branch: entry.branch, mode: 'local', commitShas };
+          console.log(`[publish] remote is not GitHub — branch ${entry.handle.branch} pushed, PR skipped`);
+          return { branch: entry.handle.branch, mode: 'local', commitShas };
         }
 
         ctx.heartbeat({ stage: 'opening-pr' });
-        const created = await entry.sandbox.exec(
+        const created = await workspaceExec(
+          entry,
           `gh pr create --title ${shellQuote(input.title)} ` +
             `--body ${shellQuote(input.body ?? 'Opened by a sandboxed agent via Temporal.')} ` +
-            `--head ${entry.branch} 2>&1`,
+            `--head ${entry.handle.branch} 2>&1`,
         );
         if (created.exitCode !== 0) {
           throw Object.assign(new Error(`gh pr create failed: ${tail(created.stdout, 500)}`), {
@@ -357,7 +666,7 @@ export function createActivities(deps: ActivityDeps) {
         const prNumber = prUrl ? Number(prUrl.split('/').pop()) : undefined;
 
         const payload: PublishResult = {
-          branch: entry.branch,
+          branch: entry.handle.branch,
           mode: 'github',
           prUrl,
           prNumber: Number.isFinite(prNumber) ? prNumber : undefined,
@@ -366,7 +675,7 @@ export function createActivities(deps: ActivityDeps) {
         assertPayloadSize(payload, 'publishBranch');
         return payload;
       } catch (error) {
-        toApplicationFailure(error, { workspaceId: input.workspaceId, branch: entry.branch });
+        toApplicationFailure(error, { workspaceId: input.workspaceId, branch: entry.handle.branch });
       }
     },
   };
@@ -419,10 +728,12 @@ function shellQuote(value: string): string {
  * this, commit collection silently degrades to "the last 20 commits", which
  * includes history the agent never touched.
  */
-async function detectBaseRef(sandbox: { exec: (cmd: string) => Promise<{ exitCode: number; stdout: string }> }): Promise<string> {
+async function detectBaseRef(
+  exec: (cmd: string) => Promise<{ exitCode: number; stdout: string }>,
+): Promise<string> {
   const candidates = ['origin/HEAD', 'origin/main', 'origin/master', 'main', 'master'];
   for (const ref of candidates) {
-    const { exitCode } = await sandbox.exec(`git rev-parse --verify --quiet ${ref}`);
+    const { exitCode } = await exec(`git rev-parse --verify --quiet ${ref}`);
     if (exitCode === 0) return ref;
   }
   // Nothing recognisable: diff against the repo's first commit so we still

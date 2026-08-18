@@ -19,7 +19,6 @@ import { claudeCode } from '@ai-hero/sandcastle';
 import path from 'node:path';
 import { createActivities } from '#lib/activities';
 import * as registry from '#lib/registry';
-import { initOwnership } from '#lib/reaper';
 import type { ImplementReport } from '#lib/schemas';
 
 const repoUrl = process.argv[2];
@@ -28,7 +27,6 @@ if (!repoUrl) {
   process.exit(1);
 }
 
-initOwnership(path.resolve('./logs'));
 
 const activities = createActivities({
   agent: claudeCode(process.env.AGENT_MODEL ?? 'claude-sonnet-4-6', {
@@ -104,6 +102,6 @@ try {
     process.exitCode = remembered ? 0 : 1;
   }
 } finally {
-  if (workspaceId) await registry.remove(workspaceId).catch(() => {});
+  if (workspaceId) await registry.teardown(workspaceId).catch(() => {});
   await registry.closeAll().catch(() => {});
 }
