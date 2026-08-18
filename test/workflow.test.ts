@@ -20,7 +20,6 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { approveSignal, statusQuery } from '../src/example/workflows.js';
 import type { Activities } from '#lib/activities';
-import type { ProvisionWorkspaceInput } from '#lib/types';
 
 const workflowsPath = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -137,23 +136,44 @@ function mockActivities(options: MockOptions = {}): Activities {
         linesSeen: 12,
       };
     },
-    async runAgent() {
-      return {
-        commitShas: ['abc1234'],
-        sessionId: 'session-1',
-        logPath: '/tmp/agent.log',
-        output: { summary: 'fixed', filesChanged: ['sum.js'], testsPass: true },
-      };
+    // B2 / B3 / B5 — the session chain.
+    async resolveResumeSession(input: { requestedSessionId?: string }) {
+      return input.requestedSessionId
+        ? { sessionId: input.requestedSessionId, source: 'input' }
+        : { source: 'none' };
     },
-    async publishBranch() {
+    async restoreSession(input: { sessionId: string }) {
+      return { sessionFilePath: `/home/agent/.kiro/sessions/${input.sessionId}.json` };
+    },
+    async captureSession(input: { expectedSessionId?: string }) {
+      return input.expectedSessionId
+        ? {
+            sessionId: input.expectedSessionId,
+            sessionFilePath: `/logs/sessions/${input.expectedSessionId}.json`,
+          }
+        : {};
+    },
+    // B6 + B7.
+    async extractReport() {
+      return { output: { summary: 'fixed', filesChanged: ['sum.js'], testsPass: true } };
+    },
+    async collectCommits() {
+      return { commitShas: ['abc1234'], baseRef: 'main' };
+    },
+    // C1-C4. No remote, so this is the local-mode path — the same shape the old
+    // publishBranch mock returned.
+    async detectPublishBase() {
+      return { baseRef: 'main', commitShas: ['abc1234'] };
+    },
+    async checkRemote() {
       options.onPublish?.();
-      return {
-        branch: 'agent/x',
-        mode: 'local' as const,
-        commitShas: ['abc1234'],
-        prUrl: undefined,
-        prNumber: undefined,
-      };
+      return { hasRemote: false, isGitHub: false };
+    },
+    async pushBranch() {
+      return { pushed: true };
+    },
+    async openPullRequest() {
+      return { prUrl: undefined, prNumber: undefined };
     },
   } as unknown as Activities;
 }
@@ -298,13 +318,8 @@ describe('issueToPr', () => {
         status = await handle.query(statusQuery);
       }
       expect(status.testsPassing).toBe(true);
-
-      // The typed report is NOT asserted here, and its absence is a real
-      // temporary regression rather than a relaxed test. Extraction is B6
-      // (migration doc §6.2), which lands in phase 3; until then runIteration
-      // composes B1 and B4 only, so nothing parses the agent's tagged block and
-      // `status.report` stays undefined. Restore this assertion with B6.
-      expect(status.report).toBeUndefined();
+      // Restored with B6: runIteration extracts the tagged block again.
+      expect(status.report?.summary).toBe('fixed');
 
       await handle.signal(approveSignal, { approved: true });
       await handle.result();

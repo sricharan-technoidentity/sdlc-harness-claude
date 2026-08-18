@@ -58,6 +58,24 @@ function readFlagValue(name) {
   return at >= 0 ? argv[at + 1] : undefined;
 }
 
+/**
+ * Stand in for the agent's memory.
+ *
+ * If a previous turn mentioned a number and this turn asks what it was, name
+ * it. That is exactly the drill:resume question, and answering it requires the
+ * restored store — there is nowhere else the number could come from.
+ */
+function recallSummary(priorTurns, prompt) {
+  if (/what number|remember earlier|previous message/i.test(prompt)) {
+    for (const turn of [...priorTurns].reverse()) {
+      const found = /\b(\d{6})\b/.exec(turn.prompt ?? '');
+      if (found) return `The number was ${found[1]}`;
+    }
+    return 'The number was NONE';
+  }
+  return 'dummy run completed';
+}
+
 function listSessions() {
   mkdirSync(sessionDir, { recursive: true });
   const files = readdirSync(sessionDir).filter((f) => f.endsWith('.json'));
@@ -108,6 +126,19 @@ async function chat() {
   const mode = env('DUMMY_KIRO_MODE', 'stream');
   const emit = (line) => (mode === 'buffer' ? out.push(line) : process.stdout.write(`${line}\n`));
 
+  // Read any restored conversation BEFORE producing output, so the report can
+  // recall from it. This is what makes drill:resume decisive: run 2 can only
+  // name the number if B3 actually put run 1's store back.
+  const storePath = join(sessionDir, `${sessionId}.json`);
+  let priorTurns = [];
+  if (resumeId) {
+    try {
+      priorTurns = JSON.parse(readFileSync(storePath, 'utf8')).turns ?? [];
+    } catch {
+      process.stderr.write(`warning: no session ${resumeId} to resume; starting fresh\n`);
+    }
+  }
+
   const silentMs = num('DUMMY_KIRO_SILENT_MS', 0);
   if (silentMs > 0) await sleep(silentMs);
 
@@ -132,7 +163,13 @@ async function chat() {
   if (flag('DUMMY_KIRO_REPORT', '1')) {
     const tag = env('DUMMY_KIRO_TAG', 'report');
     emit(`<${tag}>`);
-    emit(JSON.stringify({ summary: 'dummy run completed', testsPass: true, filesChanged: touch ? [touch] : [] }));
+    emit(
+      JSON.stringify({
+        summary: recallSummary(priorTurns, prompt),
+        testsPass: true,
+        filesChanged: touch ? [touch] : [],
+      }),
+    );
     emit(`</${tag}>`);
   }
 
@@ -141,17 +178,11 @@ async function chat() {
   // Session store: written last so a capture step has something to find, and
   // so a resumed run can prove it read the earlier one (the drill:resume idea).
   mkdirSync(sessionDir, { recursive: true });
-  const path = join(sessionDir, `${sessionId}.json`);
-  let turns = [];
-  if (resumeId) {
-    try {
-      turns = JSON.parse(readFileSync(path, 'utf8')).turns ?? [];
-    } catch {
-      process.stderr.write(`warning: no session ${resumeId} to resume; starting fresh\n`);
-    }
-  }
-  turns.push({ prompt, at: new Date().toISOString() });
-  writeFileSync(path, JSON.stringify({ sessionId, cwd: process.cwd(), updatedAt: new Date().toISOString(), turns }, null, 2));
+  const turns = [...priorTurns, { prompt, at: new Date().toISOString() }];
+  writeFileSync(
+    storePath,
+    JSON.stringify({ sessionId, cwd: process.cwd(), updatedAt: new Date().toISOString(), turns }, null, 2),
+  );
 
   if (mode === 'buffer') process.stdout.write(`${out.join('\n')}\n`);
   process.exit(num('DUMMY_KIRO_EXIT', 0));
