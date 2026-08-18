@@ -65,6 +65,8 @@ export interface CreateContainerOptions {
    * cannot commit them.
    */
   gitDir?: string;
+  /** Additional bind mounts, e.g. a tool the image does not ship. */
+  extraMounts?: { source: string; target: string; readOnly?: boolean }[];
   labels: ContainerLabels;
   env?: Record<string, string | undefined>;
   /** Host uid:gid the mount is owned by. Paired with --userns=keep-id; see below. */
@@ -145,6 +147,11 @@ export async function createContainer(options: CreateContainerOptions): Promise<
     assertMountablePath(options.gitDir);
     // Same path inside as outside — see the field comment. Not negotiable.
     args.push('--volume', `${options.gitDir}:${options.gitDir}`);
+  }
+
+  for (const mount of options.extraMounts ?? []) {
+    assertMountablePath(mount.source);
+    args.push('--volume', `${mount.source}:${mount.target}${mount.readOnly ? ':ro' : ''}`);
   }
 
   if (options.user) {

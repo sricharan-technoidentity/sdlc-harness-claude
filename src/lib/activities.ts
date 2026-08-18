@@ -7,14 +7,15 @@
  * `vercel()` is a call-site change rather than an edit here.
  */
 import { Context } from '@temporalio/activity';
-import {
-  createSandbox,
-  findClaudeSessionOnHost,
-  type AgentProvider,
-  type SandboxProvider,
-} from '@ai-hero/sandcastle';
+// TYPE-ONLY, and deliberately so: these erase at compile time, so importing
+// them does not put Sandcastle in this module's runtime graph. The two
+// superseded activities that need the real functions load them lazily (see
+// `legacySandcastle` below), which is what lets the first-party run path —
+// A2-A5, B1, B4, D1-D3 — execute in a process that never loads Sandcastle at
+// all. That is the phase 2 gate, and `npm run drill:agent` is what proves it.
+import type { AgentProvider, SandboxProvider } from '@ai-hero/sandcastle';
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { bootId, uniqueTaskQueue } from '#lib/affinity';
 import { sandboxLost, toApplicationFailure } from '#lib/errors';
@@ -23,14 +24,20 @@ import * as registry from '#lib/registry';
 import { ensureRepo } from '#lib/repo';
 import { resolveSchema } from '#lib/schemas';
 import * as podman from '#lib/runtime/podman';
+import { CONTAINER_WORKDIR } from '#lib/runtime/podman';
 import * as worktree from '#lib/runtime/worktree';
 import * as provision from '#lib/runtime/provision';
 import type { SandboxHandle } from '#lib/runtime/provision';
+import type { AgentRunner } from '#lib/runtime/agent';
 import { EXEC_TAIL_BYTES, MAX_ACTIVITY_RESULT_BYTES } from '#lib/types';
 import type {
   AgentCheckpoint,
   CreateWorktreeInput,
   CreateWorktreeResult,
+  InvokeAgentInput,
+  InvokeAgentResult,
+  RenderPromptInput,
+  RenderPromptResult,
   ExecInput,
   ExecResult,
   PrepareRepoInput,
@@ -51,10 +58,20 @@ import type {
 } from '#lib/types';
 
 export interface ActivityDeps {
-  /** Sandbox provider — `docker()` in production, a fake in tests. Legacy agent path only. */
-  sandbox: SandboxProvider;
-  /** Coding agent — `claudeCode(model)` by default. Legacy agent path only. */
-  agent: AgentProvider;
+  /**
+   * Sandcastle providers for the SUPERSEDED coarse activities.
+   *
+   * Optional since phase 2: the first-party path needs neither, and requiring
+   * them would force every caller to import Sandcastle just to construct the
+   * deps — which is precisely what the phase 2 gate says the run path must not
+   * do. Kept selectable for rollback until phase 4 (migration doc §12).
+   */
+  sandbox?: SandboxProvider;
+  agent?: AgentProvider;
+  /** First-party agent runner (phase 2). What B4 invokes. */
+  agentRunner: AgentRunner;
+  /** Extra bind mounts for every workspace container. */
+  containerMounts?: { source: string; target: string; readOnly?: boolean }[];
   /** Where host clones live. */
   repoRoot: string;
   /** Where agent logs are written. Full transcripts stay here (invariant 3). */
@@ -96,6 +113,15 @@ async function traced<T>(
     console.log(`[${name}] fail durationMs=${Date.now() - started}`);
     throw error;
   }
+}
+
+/**
+ * Load Sandcastle only if a superseded activity actually runs.
+ *
+ * Deleted entirely at phase 4 along with the dependency.
+ */
+async function legacySandcastle() {
+  return import('@ai-hero/sandcastle');
 }
 
 /** Pinned activities all start the same way: find the workspace or declare it lost. */
@@ -245,6 +271,7 @@ export function createActivities(deps: ActivityDeps) {
             user: deps.containerUser,
             network: deps.network,
             cpus: deps.cpus,
+            extraMounts: deps.containerMounts,
           });
           ctx.heartbeat({ stage: 'wait-ready' });
 
@@ -275,6 +302,173 @@ export function createActivities(deps: ActivityDeps) {
           toApplicationFailure(error, { workspaceId: input.workspaceId, branch: entry.handle.branch });
         }
       });
+    },
+
+    /* ------------------------------------------------------------------ *
+     * B1 / B4 — the per-iteration chain (§6.2), phase 2.
+     * ------------------------------------------------------------------ */
+
+    /**
+     * B1. Render the prompt to a file in the worktree.
+     *
+     * Two reasons this is its own activity rather than a step inside the agent
+     * run. It makes prompt construction auditable — previously it happened
+     * inside Sandcastle and left no trace of what the agent was actually asked.
+     * And it keeps the prompt out of argv: a single argument is capped at
+     * 128 KB, and prompts carry issue bodies and prior failure output, so a
+     * large ticket would otherwise fail at exec time (risk register item 1).
+     *
+     * Returns the path and a byte count. Never the text (invariant 3).
+     */
+    async renderPrompt(input: RenderPromptInput): Promise<RenderPromptResult> {
+      const entry = requireWorkspace(input.workspaceId);
+      return traced(
+        'renderPrompt',
+        { workspaceId: input.workspaceId, promptFile: input.promptFile, iteration: input.iteration },
+        async () => {
+          try {
+            const template = await readFile(path.resolve(input.promptFile), 'utf8').catch(() => {
+              throw Object.assign(
+                new Error(`Prompt template ${input.promptFile} not found on this worker.`),
+                { name: 'PromptError' }, // non-retryable: the file will not appear
+              );
+            });
+
+            const rendered = substitute(template, input.promptArgs ?? {});
+
+            // `.sdlc/` is scratch: the agent's own working notes, not part of
+            // the change under review. Ignoring it inside the worktree keeps it
+            // out of the diff a human is asked to approve.
+            const scratchDir = path.join(entry.handle.worktreePath, '.sdlc');
+            await mkdir(scratchDir, { recursive: true });
+            await writeFile(path.join(scratchDir, '.gitignore'), '*\n', 'utf8');
+
+            const fileName = `prompt-${input.iteration}.md`;
+            await writeFile(path.join(scratchDir, fileName), rendered, 'utf8');
+
+            const payload: RenderPromptResult = {
+              // The path the CONTAINER will use, since that is who reads it.
+              promptPath: `${CONTAINER_WORKDIR}/.sdlc/${fileName}`,
+              promptBytes: Buffer.byteLength(rendered),
+            };
+            assertPayloadSize(payload, 'renderPrompt');
+            return payload;
+          } catch (error) {
+            toApplicationFailure(error, {
+              workspaceId: input.workspaceId,
+              promptFile: input.promptFile,
+            });
+          }
+        },
+      );
+    },
+
+    /**
+     * B4. Run the agent.
+     *
+     * This is where the seams between the runtime and Temporal meet, and each
+     * one is a behaviour the migration had to keep:
+     *
+     *  CANCELLATION — the abort signal reaches the in-container process, not
+     *  just the host-side `podman exec` client, which would otherwise leave the
+     *  agent running (risk register item 5; handled in runtime/podman.ts).
+     *
+     *  LIVENESS — heartbeats fire per output line AND on a 15s timer. The timer
+     *  is not redundant: whether Kiro streams or buffers until exit is still
+     *  unverified (§4.2 item 1), and if it buffers, a purely line-driven loop
+     *  heartbeats nothing and the activity dies at heartbeatTimeout looking
+     *  hung (risk register item 13).
+     *
+     *  RESUME-ON-RETRY — the checkpoint carries the session id, so a retry
+     *  continues the conversation instead of restarting from the prompt. The id
+     *  is heartbeated the moment it exists, before the run finishes, so it
+     *  survives an attempt that dies mid-flight (item 6).
+     */
+    async invokeAgent(input: InvokeAgentInput): Promise<InvokeAgentResult> {
+      const entry = requireWorkspace(input.workspaceId);
+      const ctx = Context.current();
+      await mkdir(deps.logRoot, { recursive: true });
+      const logPath = path.join(
+        deps.logRoot,
+        `${input.workspaceId}-agent-${input.iteration ?? 0}-${ctx.info.attempt}.log`,
+      );
+
+      const previous = ctx.info.heartbeatDetails as AgentCheckpoint | undefined;
+      const checkpoint: AgentCheckpoint = {
+        sessionId: input.sessionId ?? previous?.sessionId,
+        iteration: input.iteration ?? previous?.iteration ?? 0,
+        commitCount: previous?.commitCount ?? 0,
+        updatedAt: Date.now(),
+        linesSeen: 0,
+      };
+
+      return traced(
+        'invokeAgent',
+        { workspaceId: input.workspaceId, iteration: checkpoint.iteration, attempt: ctx.info.attempt },
+        async () => {
+          if (!entry.handle.containerId) {
+            throw sandboxLost(input.workspaceId, uniqueTaskQueue());
+          }
+
+          // Timer-driven liveness. Runs alongside the per-line heartbeats so a
+          // buffered agent still reports in.
+          const ticker = setInterval(() => {
+            checkpoint.updatedAt = Date.now();
+            ctx.heartbeat(checkpoint);
+          }, 15_000);
+          ticker.unref?.();
+
+          try {
+            await deps.agentRunner.preflight(entry.handle.containerId);
+
+            const result = await deps.agentRunner.run({
+              containerId: entry.handle.containerId,
+              promptPath: input.promptPath,
+              sessionId: checkpoint.sessionId,
+              idleTimeoutMs: (input.idleTimeoutSeconds ?? 600) * 1000,
+              logPath,
+              signal: ctx.cancellationSignal,
+              onEvent: (event) => {
+                if (event.type === 'line') {
+                  checkpoint.linesSeen = (checkpoint.linesSeen ?? 0) + 1;
+                  checkpoint.updatedAt = Date.now();
+                  ctx.heartbeat(checkpoint);
+                  return;
+                }
+                if (event.type === 'session') {
+                  // Item 6: capture, heartbeat, continue — in that order.
+                  checkpoint.sessionId = event.sessionId;
+                  ctx.heartbeat(checkpoint);
+                }
+              },
+            });
+
+            checkpoint.sessionId = result.sessionId ?? checkpoint.sessionId;
+            checkpoint.linesSeen = result.linesSeen;
+            ctx.heartbeat(checkpoint);
+
+            const payload: InvokeAgentResult = {
+              exitCode: result.exitCode,
+              completionSignal: result.completionSignal,
+              sessionId: result.sessionId,
+              logPath: result.logPath,
+              linesSeen: result.linesSeen,
+            };
+            assertPayloadSize(payload, 'invokeAgent');
+            return payload;
+          } catch (error) {
+            toApplicationFailure(error, {
+              workspaceId: input.workspaceId,
+              branch: entry.handle.branch,
+              logPath,
+              // Carried so the retry can resume even though this attempt failed.
+              sessionId: checkpoint.sessionId,
+            });
+          } finally {
+            clearInterval(ticker);
+          }
+        },
+      );
     },
 
     /* ------------------------------------------------------------------ *
@@ -347,6 +541,15 @@ export function createActivities(deps: ActivityDeps) {
      */
     async provisionWorkspace(input: ProvisionWorkspaceInput): Promise<WorkspaceHandle> {
       const ctx = Context.current();
+      if (!deps.sandbox) {
+        throw Object.assign(
+          new Error(
+            `provisionWorkspace needs the Sandcastle sandbox provider, which this worker was not ` +
+              `given. Use the A2-A5 chain (prepareRepo/createWorktree/startContainer/verifyWorkspace).`,
+          ),
+          { name: 'ConfigDirError' },
+        );
+      }
       try {
         // Sandcastle's createSandbox() takes a local repo dir, not a URL, so
         // cloning is ours to own (see docs/sandcastle-api-notes.md).
@@ -358,6 +561,7 @@ export function createActivities(deps: ActivityDeps) {
 
         ctx.heartbeat({ stage: 'creating-sandbox' });
 
+        const { createSandbox } = await legacySandcastle();
         const sandbox = await createSandbox({
           cwd: repoPath,
           branch: input.branch,
@@ -485,6 +689,7 @@ export function createActivities(deps: ActivityDeps) {
       // requirement.
       let resumeSession: string | undefined;
       if (requestedSession) {
+        const { findClaudeSessionOnHost } = await legacySandcastle();
         const found = await findClaudeSessionOnHost(requestedSession).catch(() => undefined);
         if (found?.path) {
           resumeSession = requestedSession;
@@ -512,11 +717,11 @@ export function createActivities(deps: ActivityDeps) {
       // an agent in, and shimming one would provision a second worktree behind
       // the workflow's back. Fail loudly instead — Phase 2 replaces this whole
       // activity with B1/B4 on the first-party runtime.
-      if (!entry.legacySandbox) {
+      if (!entry.legacySandbox || !deps.agent) {
         throw Object.assign(
           new Error(
-            `Workspace ${input.workspaceId} runs on the first-party runtime, which has no agent ` +
-              `yet (migration phase 2). Use provisionWorkspace for agent runs until then.`,
+            `runAgent is the superseded Sandcastle path and this workspace does not use it. ` +
+              `Call runIteration (renderPrompt + invokeAgent) instead.`,
           ),
           { name: 'ConfigDirError' }, // non-retryable: retrying cannot supply an agent
         );
@@ -709,6 +914,27 @@ export function assertPayloadSize(value: unknown, label: string): void {
 
 async function writeLog(logPath: string, contents: string): Promise<void> {
   await writeFile(logPath, contents, 'utf8');
+}
+
+/**
+ * `{{KEY}}` substitution for prompt templates.
+ *
+ * Deliberately the whole feature. Sandcastle also pre-processed shell
+ * expressions inside prompts; that is dropped rather than ported (§8.5) — a
+ * prompt is data, and evaluating shell out of it inside the worker is a
+ * capability nothing here needs.
+ *
+ * An unreplaced placeholder is left standing rather than blanked, so a missing
+ * argument is visible in the rendered prompt instead of silently becoming an
+ * empty instruction.
+ */
+export function substitute(
+  template: string,
+  args: Record<string, string | number | boolean>,
+): string {
+  return template.replace(/\{\{([A-Z0-9_]+)\}\}/g, (match, key: string) =>
+    key in args ? String(args[key]) : match,
+  );
 }
 
 /**

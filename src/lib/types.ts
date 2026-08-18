@@ -166,12 +166,78 @@ export interface RemoveWorktreeResult {
   preservedWorktreePath?: string;
 }
 
+/* ------------------------------------------------------------------ *
+ * Per-iteration chain (migration doc §6.2). B1 and B4 land in phase 2;
+ * B2/B3/B5/B6/B7 follow in phase 3.
+ * ------------------------------------------------------------------ */
+
+/** B1 — prompt construction, previously invisible inside Sandcastle. */
+export interface RenderPromptInput {
+  workspaceId: string;
+  /** Template path on the worker, e.g. `prompts/implement-issue.md`. */
+  promptFile: string;
+  promptArgs?: Record<string, string | number | boolean>;
+  iteration: number;
+}
+
+export interface RenderPromptResult {
+  /** Path AS SEEN INSIDE the container. The rendered text never enters a payload. */
+  promptPath: string;
+  promptBytes: number;
+}
+
+/** B4 — the agent run itself. */
+export interface InvokeAgentInput {
+  workspaceId: string;
+  promptPath: string;
+  sessionId?: string;
+  /** Seconds of silence before the agent is considered stalled. Default 600. */
+  idleTimeoutSeconds?: number;
+  iteration?: number;
+}
+
+export interface InvokeAgentResult {
+  exitCode: number;
+  completionSignal?: string;
+  sessionId?: string;
+  logPath: string;
+  linesSeen: number;
+}
+
+/** What a pipeline asks for in one pass of the loop. */
+export interface RunIterationInput {
+  promptFile: string;
+  promptArgs?: Record<string, string | number | boolean>;
+  iteration: number;
+  resumeSession?: string;
+  idleTimeoutSeconds?: number;
+  /**
+   * Extract and validate a tagged block from the agent's output.
+   *
+   * Wired in phase 3 (B6). Accepted now so pipelines do not change shape twice.
+   */
+  output?: { tag: string; schemaName: SchemaName };
+}
+
+export interface IterationResult {
+  exitCode: number;
+  sessionId?: string;
+  completionSignal?: string;
+  logPath: string;
+  promptBytes: number;
+  /** Populated by B6/B7 in phase 3. */
+  output?: unknown;
+  commitShas?: string[];
+}
+
 /** Checkpoint carried in Temporal heartbeat details; read back via `info.heartbeatDetails`. */
 export interface AgentCheckpoint {
   sessionId?: string;
   iteration: number;
   commitCount: number;
   updatedAt: number;
+  /** Lines seen so far — lets a retry report how far the dead attempt got. */
+  linesSeen?: number;
 }
 
 /** Max serialized size for any activity return value. Enforcement of invariant 3. */

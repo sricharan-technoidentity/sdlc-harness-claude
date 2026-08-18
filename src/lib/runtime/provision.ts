@@ -133,6 +133,7 @@ export interface StartContainerOptions {
   user?: { uid: number; gid: number };
   network?: string;
   cpus?: string;
+  extraMounts?: { source: string; target: string; readOnly?: boolean }[];
 }
 
 /** Activity A4's guts: create + start, returning the id and the in-container workdir. */
@@ -157,6 +158,7 @@ export async function startContainer(
     user: options.user,
     network: options.network,
     cpus: options.cpus,
+    extraMounts: options.extraMounts,
   });
 
   handle.containerId = containerId;
