@@ -375,6 +375,57 @@ session id looks like in real output, or whether usage data exists at all.
 
 ---
 
+## Phase 3 — found by running it
+
+### P3-a. `--userns=keep-id` leaves `HOME` empty in the container
+
+The fix that made the bind mount writable (0b2) breaks something else. keep-id
+injects a passwd entry for the HOST uid, and that displaces the image's
+`ENV HOME`. Measured: `podman exec <id> printenv HOME` returns **empty**, and
+`podman run --env HOME=...` does **not** survive into `podman exec` either — the
+exec re-derives its environment.
+
+Consequence: anything writing to `~` fails. Kiro's session store is `~/.kiro`,
+so resume would have broken with no visible cause — the agent runs fine, the
+store is silently never written, and every later run starts cold.
+
+Fixed by setting `HOME` explicitly at BOTH container creation and every exec
+(`CONTAINER_HOME` in `runtime/podman.ts`). Nothing may rely on the image's
+default.
+
+### P3-b. "find session on host" means the HOST, not the container
+
+First implementation of B2 asked the container whether it knew the session. A
+freshly-provisioned container never does — that is precisely what B3 is for — so
+B2 always answered `none` and every run silently degraded to a fresh
+conversation. The drill caught it: `B2 source : none` with a capture sitting on
+disk.
+
+What decides whether resume is possible is whether an earlier run's B5 left a
+capture on THIS worker. `findSessionOnHost` now checks the host path. Worth
+noting because the failure is invisible without a decisive drill — the run
+succeeds, the report is fine, only continuity is quietly gone.
+
+### What the phase 3 gate does and does not prove
+
+`drill:resume` passes: run 2 recalled a number told only to run 1, across two
+separate containers, with the store captured (B5), resolved (B2) and restored
+(B3) in between. That proves the capture/restore **plumbing** and the store
+contract in `runtime/session.ts` hold together.
+
+It does not prove Kiro's real store looks like that contract. §4.2 item 2 is
+still unanswered and `test/fixtures/kiro/` is still empty. The contract is
+confined to `SESSION_DIR` and `rewriteStoredCwd`, so replacing it is a one-file
+change.
+
+Two §6 steps did not fire in the gate run, both because their conditions were
+not met rather than because they are missing: **B3** (attempt 1 has no prior
+session, so B2 correctly returned `none`) and **C4** (the drill remote is a bare
+repo, not GitHub, so C2 correctly skipped the PR). B3 is proven by
+`drill:resume`; C4 remains unexercised until a real GitHub remote is available.
+
+---
+
 ## Summary of deviations to fold into the work order
 
 1. §3.2 / §11 item 12 — `C:\…` volume paths work; the fail-fast path-translation
@@ -409,4 +460,8 @@ session id looks like in real output, or whether usage data exists at all.
 15. §11 item 3 — "any output line" cannot detect the auth hang, which emits output
     continuously. Amended to meaningful lines plus a credential pre-flight (P2-a).
 16. §6.2 — `runIteration` is B1+B4 until phase 3, so `issueToPr` produces no typed
-    report in the meantime (P2-b).
+    report in the meantime (P2-b). RESOLVED in phase 3 by B6.
+17. §3.3 — `--userns=keep-id` leaves HOME empty, at creation AND at exec. Set it
+    explicitly or every write to `~` fails, including Kiro's session store (P3-a).
+18. §6.2 / §8.3 — B2's "find session on host" must check the WORKER's captured store,
+    not the container's; asking the container always answers no (P3-b).

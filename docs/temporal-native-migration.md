@@ -1,7 +1,7 @@
 # Migration: from `@ai-hero/sandcastle` to a first-party, Temporal-native sandbox runtime — **Podman + Kiro CLI + local Temporal dev server**
 
-**Status:** in progress — **Phases 1 and 2 gates passed**; Phase 0's Kiro fixtures are
-still missing, so phase 2 was built and gated against a stand-in agent.
+**Status:** in progress — **Phases 1, 2 and 3 gates passed**; Phase 0's Kiro fixtures are
+still missing, so the agent and session work was built and gated against a stand-in.
 
 Phase 1 (container + worktree runtime, activities A2-A5 and D1-D3) is verified on
 Podman + a local dev server inside WSL2: `sandboxSmoke` completes with A2-A5 as four
@@ -17,6 +17,13 @@ attributes upserted at every stage. Two deviations, both in `phase0-findings.md`
 item 3's watchdog rule cannot detect the measured auth hang and was amended to
 meaningful lines plus a credential pre-flight (P2-a), and `issueToPr` produces no typed
 report until B6 lands in phase 3 (P2-b).
+
+Phase 3 completes the per-iteration chain (B2-B7) and the publish chain (C1-C4), and
+deletes `runAgent`. `drill:resume` passes across two separate containers; a full
+`issueToPr` run shows 17 distinct activity events. Two more defects found by running
+it: `--userns=keep-id` leaves `HOME` empty so nothing can write to `~` (P3-a), and B2
+was asking the container rather than the worker whether a session existed, which
+silently downgraded every run to a fresh conversation (P3-b).
 
 | Phase 0 part | State (2026-08-18) |
 |---|---|
