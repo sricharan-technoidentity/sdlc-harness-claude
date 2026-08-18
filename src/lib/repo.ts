@@ -41,6 +41,7 @@ export async function ensureRepo(options: EnsureRepoOptions): Promise<string> {
   const { repoUrl, repoRoot, onProgress } = options;
 
   assertNoEmbeddedCredentials(repoUrl);
+  assertAllowedScheme(repoUrl);
 
   // A local path is already a repo — use it in place. Cloning it would detach
   // the demo from the repo the user is actually looking at.
@@ -71,28 +72,61 @@ export async function ensureRepo(options: EnsureRepoOptions): Promise<string> {
     await exec(
       'git',
       [
+        ...credentialHelper(repoUrl),
         '-C', target,
         'fetch', '--prune', '--quiet',
-        authenticated(repoUrl),
+        '--', repoUrl,
         '+refs/heads/*:refs/remotes/origin/*',
       ],
-      { env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
+      { env: gitEnv() },
     );
     return target;
   }
 
   onProgress?.('cloning');
-  await exec('git', ['clone', '--quiet', authenticated(repoUrl), target], {
-    // Fail fast rather than hanging on a credential prompt: a worker has no
-    // terminal, so an interactive prompt would block until the activity times out.
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  await exec('git', [...credentialHelper(repoUrl), 'clone', '--quiet', '--', repoUrl, target], {
+    env: gitEnv(),
   });
 
-  // Store the CLEAN url as the remote. `git clone` would otherwise persist the
-  // credentialed one in .git/config, where it ends up bind-mounted into every
-  // container and readable by the agent.
-  await exec('git', ['-C', target, 'remote', 'set-url', 'origin', repoUrl]);
+  // The remote is already the CLEAN url — the token never went into it — so
+  // there is nothing to scrub afterwards. Previously a credentialed url was
+  // spliced in and then unset, which left a window where .git/config held the
+  // token and any failure in between reported it.
   return target;
+}
+
+/**
+ * Authenticate through a credential helper, not by splicing the token into the
+ * URL (findings 20/21).
+ *
+ * The URL is the problem. `git clone https://x-access-token:<pat>@github.com/…`
+ * puts the token into argv, into `.git/config`, and — the part that actually
+ * leaked — into git's own error messages, which `toApplicationFailure` copies
+ * into `ApplicationFailure.message` and ships to event history.
+ *
+ * A helper keeps the secret in the worker process's environment and hands it to
+ * git over a pipe at the moment it is needed. `-c` applies it to this
+ * invocation only, so nothing is persisted to any config file.
+ */
+function credentialHelper(repoUrl: string): string[] {
+  const token = process.env.GH_TOKEN?.trim();
+  if (!token || !/^https:\/\//.test(repoUrl)) return [];
+
+  // Reads GH_TOKEN from the environment git inherits; the value is never an
+  // argument, so it cannot appear in a process listing or an error message.
+  return [
+    '-c',
+    'credential.helper=!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f',
+  ];
+}
+
+function gitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    // Fail fast rather than hanging on a credential prompt: a worker has no
+    // terminal, so an interactive prompt would block until the activity times out.
+    GIT_TERMINAL_PROMPT: '0',
+  };
 }
 
 /**
@@ -119,13 +153,37 @@ function assertNoEmbeddedCredentials(repoUrl: string): void {
 }
 
 /**
- * Add credentials for the clone only, from the worker's own environment. The
- * token lives in the worker process and the container env — never in a payload.
+ * Only the schemes this project actually uses (finding 27).
+ *
+ * git speaks more transports than anyone intends to expose. `ext::` runs an
+ * arbitrary command; `file://` and local paths reach the worker's own disk. The
+ * repo URL is a workflow INPUT — whoever can start a workflow chooses it — so
+ * the set of transports it can reach should be the small deliberate one, not
+ * everything git happens to support.
+ *
+ * Local paths stay permitted because the demo and both drills run against a
+ * throwaway repo on disk; that is a development affordance, and a deployment
+ * that does not want it should reject relative paths at the pipeline edge.
+ * `file://` is permitted for the same reason and no other: it is the same
+ * capability as a local path spelled differently, so blocking one while allowing
+ * the other would be theatre rather than a boundary.
+ *
+ * What this actually excludes: `ext::` (runs an arbitrary command), `ssh://` and
+ * `git://` (reach other hosts), and plain `http://` (credentials in clear text).
  */
-function authenticated(repoUrl: string): string {
-  const token = process.env.GH_TOKEN?.trim();
-  if (!token || !/^https:\/\/github\.com\//.test(repoUrl)) return repoUrl;
-  return repoUrl.replace('https://github.com/', `https://x-access-token:${token}@github.com/`);
+function assertAllowedScheme(repoUrl: string): void {
+  const isLocalPath = repoUrl.startsWith('/') || repoUrl.startsWith('.');
+  if (isLocalPath || /^(https|file):\/\//.test(repoUrl)) return;
+
+  throw Object.assign(
+    new Error(
+      `repoUrl scheme is not allowed: "${repoUrl.slice(0, 60)}". ` +
+        `Permitted are https:// and local filesystem paths. git supports transports ` +
+        `(ext::, file://, ssh://) that can execute commands or reach the worker's disk, ` +
+        `and repoUrl is a workflow input.`,
+    ),
+    { name: 'CwdError' }, // non-retryable: a bad input will not become good
+  );
 }
 
 async function assertGitRepo(dir: string): Promise<void> {

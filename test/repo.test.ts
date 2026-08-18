@@ -122,3 +122,48 @@ describe('repoDirName', () => {
     );
   });
 });
+
+describe('scheme allow-list (finding 27)', () => {
+  const repoRoot = '/tmp/does-not-matter';
+
+  it('rejects ext::, which runs an arbitrary command', async () => {
+    await expect(
+      ensureRepo({ repoUrl: 'ext::sh -c whoami', repoRoot }),
+    ).rejects.toThrow(/scheme is not allowed/);
+  });
+
+  it('rejects transports that reach other hosts', async () => {
+    for (const url of ['ssh://git@example.com/r.git', 'git://example.com/r.git']) {
+      await expect(ensureRepo({ repoUrl: url, repoRoot })).rejects.toThrow(/scheme is not allowed/);
+    }
+  });
+
+  it('rejects plain http, which would carry credentials in clear text', async () => {
+    await expect(
+      ensureRepo({ repoUrl: 'http://github.com/o/r.git', repoRoot }),
+    ).rejects.toThrow(/scheme is not allowed/);
+  });
+
+  it('is non-retryable — a bad input will not become good', async () => {
+    await expect(ensureRepo({ repoUrl: 'ext::sh', repoRoot })).rejects.toMatchObject({
+      name: 'CwdError',
+    });
+  });
+});
+
+describe('credential handling (findings 20/21)', () => {
+  it('never puts the token in the repo URL', async () => {
+    // The leak this replaces: a credentialed URL reached git's argv, .git/config,
+    // and git's own error messages — which are copied into event history.
+    const previous = process.env.GH_TOKEN;
+    process.env.GH_TOKEN = `ghp_${'z'.repeat(20)}`;
+    try {
+      await expect(
+        ensureRepo({ repoUrl: 'https://github.com/nonexistent-org/nope.git', repoRoot: '/tmp/x' }),
+      ).rejects.toSatisfy((error: Error) => !error.message.includes('ghp_'));
+    } finally {
+      if (previous === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = previous;
+    }
+  }, 60_000);
+});
