@@ -27,39 +27,6 @@ export interface ProvisionWorkspaceInput {
   baseRef?: string;
 }
 
-export interface RunAgentInput {
-  workspaceId: string;
-  promptFile: string;
-  promptArgs?: Record<string, string | number | boolean>;
-  /** Resumed automatically from heartbeat details on retry; callers rarely set this. */
-  resumeSession?: string;
-  /** Seconds of silence before the agent is considered stalled. Default 600. */
-  idleTimeoutSeconds?: number;
-  /**
-   * Extract and validate a tagged block from the agent's output.
-   *
-   * A Zod schema is a live object and cannot be serialized into a Temporal
-   * payload, so the workflow names a schema rather than passing one. The
-   * activity resolves it via `src/lib/schemas.ts`.
-   */
-  output?: { tag: string; schemaName: SchemaName };
-}
-
-/**
- * Invariant 3: references, never content.
- *
- * `logPath` points at a file on the worker's disk. The full agent transcript
- * stays there and never enters a Temporal payload.
- */
-export interface RunAgentResult {
-  commitShas: string[];
-  sessionId?: string;
-  logPath: string;
-  completionSignal?: string;
-  /** Present when `output` was requested. Typed at the call site via the schema. */
-  output?: unknown;
-}
-
 export interface ExecInput {
   workspaceId: string;
   command: string;
@@ -204,6 +171,109 @@ export interface InvokeAgentResult {
   linesSeen: number;
 }
 
+/**
+ * B2 — decide whether a conversation can be continued, and say so out loud.
+ *
+ * This never fails. A missing session degrades to `none`, exactly as the old
+ * `runAgent` did internally — the difference is that the decision is now a
+ * visible event in history instead of a log line nobody reads.
+ */
+export interface ResolveResumeSessionInput {
+  workspaceId: string;
+  requestedSessionId?: string;
+}
+
+export interface ResolveResumeSessionResult {
+  sessionId?: string;
+  /**
+   * `input`     — the workflow threaded a session id and it is usable here.
+   * `heartbeat` — recovered from a previous attempt's checkpoint (B4 retries).
+   * `none`      — nothing to resume; the agent starts fresh.
+   */
+  source: 'input' | 'heartbeat' | 'none';
+}
+
+/** B3 — put the captured store back into a fresh container. */
+export interface RestoreSessionInput {
+  workspaceId: string;
+  sessionId: string;
+}
+
+export interface RestoreSessionResult {
+  /** Path inside the container. Reference only. */
+  sessionFilePath: string;
+}
+
+/** B5 — take the store out before the container is destroyed. */
+export interface CaptureSessionInput {
+  workspaceId: string;
+  expectedSessionId?: string;
+}
+
+export interface CaptureSessionResult {
+  sessionId?: string;
+  /** Host path the store was copied to, when there was one to copy. */
+  sessionFilePath?: string;
+}
+
+/** B6 — extract the agent's tagged block from the on-disk transcript. */
+export interface ExtractReportInput {
+  /** Transcript written by B4. Read from disk; its contents never enter a payload. */
+  logPath: string;
+  tag: string;
+  schemaName: SchemaName;
+}
+
+export interface ExtractReportResult {
+  /** The parsed, schema-validated object. Bounded by the schema (invariant 3). */
+  output: unknown;
+}
+
+/** B7 — what the agent actually committed. */
+export interface CollectCommitsInput {
+  workspaceId: string;
+  baseRef?: string;
+}
+
+export interface CollectCommitsResult {
+  commitShas: string[];
+  baseRef: string;
+}
+
+/* ------------------------------------------------------------------ *
+ * Publish chain (migration doc §6.3). Four events instead of one, so
+ * "what did the agent do" is separable from "did the push work".
+ * ------------------------------------------------------------------ */
+
+/** C1 — the diff base and the commits on top of it. */
+export interface DetectPublishBaseResult {
+  baseRef: string;
+  commitShas: string[];
+}
+
+/** C2 — the local-mode / GitHub branching, made explicit and queryable. */
+export interface CheckRemoteResult {
+  hasRemote: boolean;
+  isGitHub: boolean;
+}
+
+/** C3 — push. */
+export interface PushBranchResult {
+  pushed: boolean;
+}
+
+/** C4 — open the PR. */
+export interface OpenPullRequestInput {
+  workspaceId: string;
+  title: string;
+  body?: string;
+}
+
+export interface OpenPullRequestResult {
+  prUrl?: string;
+  prNumber?: number;
+}
+
 /** What a pipeline asks for in one pass of the loop. */
 export interface RunIterationInput {
   promptFile: string;
@@ -211,11 +281,7 @@ export interface RunIterationInput {
   iteration: number;
   resumeSession?: string;
   idleTimeoutSeconds?: number;
-  /**
-   * Extract and validate a tagged block from the agent's output.
-   *
-   * Wired in phase 3 (B6). Accepted now so pipelines do not change shape twice.
-   */
+  /** Extract and validate a tagged block from the agent's output (routes to B6). */
   output?: { tag: string; schemaName: SchemaName };
 }
 
@@ -225,9 +291,13 @@ export interface IterationResult {
   completionSignal?: string;
   logPath: string;
   promptBytes: number;
-  /** Populated by B6/B7 in phase 3. */
+  /** From B6, when `output` was requested. */
   output?: unknown;
+  /** From B7. */
   commitShas?: string[];
+  baseRef?: string;
+  /** What B2 decided. Lets a pipeline see that continuity was lost, not guess. */
+  resumeSource?: 'input' | 'heartbeat' | 'none';
 }
 
 /** Checkpoint carried in Temporal heartbeat details; read back via `info.heartbeatDetails`. */

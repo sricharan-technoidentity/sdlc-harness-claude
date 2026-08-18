@@ -27,15 +27,31 @@ import * as podman from '#lib/runtime/podman';
 import { CONTAINER_WORKDIR } from '#lib/runtime/podman';
 import * as worktree from '#lib/runtime/worktree';
 import * as provision from '#lib/runtime/provision';
+import * as session from '#lib/runtime/session';
 import type { SandboxHandle } from '#lib/runtime/provision';
 import type { AgentRunner } from '#lib/runtime/agent';
 import { EXEC_TAIL_BYTES, MAX_ACTIVITY_RESULT_BYTES } from '#lib/types';
 import type {
   AgentCheckpoint,
+  CaptureSessionInput,
+  CaptureSessionResult,
+  CheckRemoteResult,
+  CollectCommitsInput,
+  CollectCommitsResult,
+  ResolveResumeSessionInput,
+  ResolveResumeSessionResult,
+  RestoreSessionInput,
+  RestoreSessionResult,
   CreateWorktreeInput,
   CreateWorktreeResult,
+  DetectPublishBaseResult,
+  ExtractReportInput,
+  ExtractReportResult,
   InvokeAgentInput,
   InvokeAgentResult,
+  OpenPullRequestInput,
+  OpenPullRequestResult,
+  PushBranchResult,
   RenderPromptInput,
   RenderPromptResult,
   ExecInput,
@@ -47,8 +63,6 @@ import type {
   PublishResult,
   RemoveWorktreeInput,
   RemoveWorktreeResult,
-  RunAgentInput,
-  RunAgentResult,
   StartContainerInput,
   StartContainerResult,
   StopContainerResult,
@@ -471,6 +485,306 @@ export function createActivities(deps: ActivityDeps) {
       );
     },
 
+    /**
+     * B2. Can this conversation be continued here?
+     *
+     * Never throws. Resume requires the captured store on THIS worker, and after
+     * a re-provision onto a different host it will not be there; handing a
+     * missing id to the agent fails the run for no reason. Degrading to a fresh
+     * conversation costs continuity, never work — the commits are on the branch
+     * (invariant 1).
+     *
+     * The decision used to be a log line inside runAgent. It is an event now,
+     * so "why did the agent forget?" is answerable from history alone.
+     */
+    async resolveResumeSession(
+      input: ResolveResumeSessionInput,
+    ): Promise<ResolveResumeSessionResult> {
+      const entry = requireWorkspace(input.workspaceId);
+      return traced(
+        'resolveResumeSession',
+        { workspaceId: input.workspaceId, requested: input.requestedSessionId },
+        async () => {
+          if (!input.requestedSessionId) return { source: 'none' as const };
+
+          const usable = await session
+            .findSessionOnHost(deps.logRoot, input.requestedSessionId)
+            .catch(() => false);
+
+          if (usable) {
+            return { sessionId: input.requestedSessionId, source: 'input' as const };
+          }
+
+          // Not an error. The next line in history will be a fresh run.
+          console.warn(
+            `[resolveResumeSession] session ${input.requestedSessionId} is not on this host — ` +
+              `starting a fresh conversation. Prior commits remain on the branch.`,
+          );
+          return { source: 'none' as const };
+        },
+      );
+    },
+
+    /**
+     * B3. Put a captured store back into this container.
+     *
+     * Only scheduled when B2 found something. `SessionNotFoundError` is
+     * non-retryable: the file is either on this worker or it is not, and asking
+     * three times does not change the answer. The workflow catches it and takes
+     * the fresh path instead.
+     */
+    async restoreSession(input: RestoreSessionInput): Promise<RestoreSessionResult> {
+      const entry = requireWorkspace(input.workspaceId);
+      return traced(
+        'restoreSession',
+        { workspaceId: input.workspaceId, sessionId: input.sessionId },
+        async () => {
+          if (!entry.handle.containerId) throw sandboxLost(input.workspaceId, uniqueTaskQueue());
+          try {
+            const sessionFilePath = await session.restoreSession(
+              entry.handle.containerId,
+              input.sessionId,
+              deps.logRoot,
+            );
+            const payload: RestoreSessionResult = { sessionFilePath };
+            assertPayloadSize(payload, 'restoreSession');
+            return payload;
+          } catch (error) {
+            toApplicationFailure(error, {
+              workspaceId: input.workspaceId,
+              sessionId: input.sessionId,
+            });
+          }
+        },
+      );
+    },
+
+    /**
+     * B5. Take the store out before the container is destroyed.
+     *
+     * A missing store after a SUCCESSFUL run is a warning, not a failure. The
+     * work is already committed to the branch; losing the conversation costs
+     * the next attempt some context and nothing else. Failing the activity here
+     * would turn a completed run into a retried one for no gain.
+     */
+    async captureSession(input: CaptureSessionInput): Promise<CaptureSessionResult> {
+      const entry = requireWorkspace(input.workspaceId);
+      return traced(
+        'captureSession',
+        { workspaceId: input.workspaceId, sessionId: input.expectedSessionId },
+        async () => {
+          if (!input.expectedSessionId || !entry.handle.containerId) return {};
+
+          const sessionFilePath = await session
+            .captureSession(entry.handle.containerId, input.expectedSessionId, deps.logRoot)
+            .catch((error: unknown) => {
+              console.warn(`[captureSession] ${input.expectedSessionId} could not be read:`, error);
+              return undefined;
+            });
+
+          if (!sessionFilePath) {
+            console.warn(
+              `[captureSession] no store for ${input.expectedSessionId}; the next attempt starts fresh. ` +
+                `Commits are on the branch regardless.`,
+            );
+          }
+
+          const payload: CaptureSessionResult = {
+            sessionId: sessionFilePath ? input.expectedSessionId : undefined,
+            sessionFilePath,
+          };
+          assertPayloadSize(payload, 'captureSession');
+          return payload;
+        },
+      );
+    },
+
+    /**
+     * B6. Extract the agent's structured report from the transcript.
+     *
+     * Reads the log from disk rather than taking stdout as an argument: the
+     * transcript can be megabytes, and it must never cross the activity
+     * boundary (invariant 3). Only the parsed, schema-bounded object comes back.
+     *
+     * `StructuredOutputError` is deliberately NOT retried by Temporal. Running
+     * the same extraction against the same file three times produces the same
+     * failure three times. The useful retry is the workflow's attempt loop,
+     * which runs the agent again with the failure fed back into the prompt —
+     * a different input, and therefore a real chance of a different answer.
+     */
+    async extractReport(input: ExtractReportInput): Promise<ExtractReportResult> {
+      return traced('extractReport', { logPath: input.logPath, tag: input.tag }, async () => {
+        try {
+          const transcript = await readFile(input.logPath, 'utf8');
+          const output = await extractTagged(transcript, {
+            tag: input.tag,
+            schema: resolveSchema(input.schemaName),
+          });
+
+          const payload: ExtractReportResult = { output };
+          assertPayloadSize(payload, 'extractReport');
+          return payload;
+        } catch (error) {
+          toApplicationFailure(error, { logPath: input.logPath, tag: input.tag });
+        }
+      });
+    },
+
+    /** B7. What the agent actually committed, as shas. */
+    async collectCommits(input: CollectCommitsInput): Promise<CollectCommitsResult> {
+      const entry = requireWorkspace(input.workspaceId);
+      return traced('collectCommits', { workspaceId: input.workspaceId }, async () => {
+        try {
+          const baseRef =
+            input.baseRef ?? entry.handle.baseRef ?? (await worktree.detectBaseRef(entry.handle.worktreePath));
+          const commitShas = await worktree.collectCommits(entry.handle.worktreePath, baseRef);
+
+          const payload: CollectCommitsResult = { commitShas, baseRef };
+          assertPayloadSize(payload, 'collectCommits');
+          return payload;
+        } catch (error) {
+          toApplicationFailure(error, { workspaceId: input.workspaceId });
+        }
+      });
+    },
+
+    /* ------------------------------------------------------------------ *
+     * C1-C4 — the publish chain (§6.3).
+     *
+     * Split so that "what did the agent do" (C1) is a separate question from
+     * "did the push work" (C3). A failed publish used to be one event that
+     * could mean either.
+     *
+     * C2-C4 run git and gh INSIDE the container, which is not incidental:
+     * GH_TOKEN exists only in the container's environment, so it is never on
+     * the host and can never reach a Temporal payload.
+     * ------------------------------------------------------------------ */
+
+    /** C1. Reuses the same base detection as B7 — the diff base is one idea, not two. */
+    async detectPublishBase(workspaceId: string): Promise<DetectPublishBaseResult> {
+      const entry = requireWorkspace(workspaceId);
+      return traced('detectPublishBase', { workspaceId }, async () => {
+        try {
+          const baseRef =
+            entry.handle.baseRef ?? (await worktree.detectBaseRef(entry.handle.worktreePath));
+          const commitShas = await worktree.collectCommits(entry.handle.worktreePath, baseRef);
+
+          const payload: DetectPublishBaseResult = { baseRef, commitShas };
+          assertPayloadSize(payload, 'detectPublishBase');
+          return payload;
+        } catch (error) {
+          toApplicationFailure(error, { workspaceId });
+        }
+      });
+    },
+
+    /**
+     * C2. Is there a remote, and is it GitHub?
+     *
+     * Both questions are asked BEFORE anything tries to use the answer. A
+     * bind-mounted local repo has no remote at all, so the commits are already
+     * in the repo the operator is looking at — there is nothing to push, and
+     * attempting it fails with "'origin' does not appear to be a git
+     * repository". And a remote is not necessarily GitHub; it may be GitLab,
+     * CodeCommit, or a bare repo on disk, in which case the branch is still
+     * worth pushing but there is no PR to open.
+     */
+    async checkRemote(workspaceId: string): Promise<CheckRemoteResult> {
+      const entry = requireWorkspace(workspaceId);
+      return traced('checkRemote', { workspaceId }, async () => {
+        const origin = await provision.execInWorkspace(
+          entry.handle,
+          ['git', 'remote', 'get-url', 'origin'],
+          { idleTimeoutMs: 60_000 },
+        );
+        if (origin.exitCode !== 0) {
+          return { hasRemote: false, isGitHub: false };
+        }
+
+        const gh = await provision.execInWorkspace(
+          entry.handle,
+          ['gh', 'repo', 'view', '--json', 'nameWithOwner'],
+          { idleTimeoutMs: 120_000 },
+        );
+
+        const payload: CheckRemoteResult = { hasRemote: true, isGitHub: gh.exitCode === 0 };
+        assertPayloadSize(payload, 'checkRemote');
+        return payload;
+      });
+    },
+
+    /** C3. Push. Argv form — no shell, so a branch name cannot be reinterpreted. */
+    async pushBranch(workspaceId: string): Promise<PushBranchResult> {
+      const entry = requireWorkspace(workspaceId);
+      const ctx = Context.current();
+      return traced('pushBranch', { workspaceId, branch: entry.handle.branch }, async () => {
+        ctx.heartbeat({ stage: 'pushing' });
+        const push = await provision.execInWorkspace(
+          entry.handle,
+          ['git', 'push', '-u', 'origin', entry.handle.branch],
+          { idleTimeoutMs: 300_000 },
+        );
+
+        if (push.exitCode !== 0) {
+          const output = tail(push.tail, 500);
+          // A push fails transiently (network, remote hiccup) or permanently
+          // (the token cannot write here). Retrying the second kind burns three
+          // container round-trips to be told 403 three times, and buries the
+          // real cause — a credential scope problem — under retry noise.
+          const denied =
+            /403|not granted|permission denied|authentication failed|could not read Username/i.test(
+              output,
+            );
+          toApplicationFailure(
+            Object.assign(new Error(`git push failed: ${output}`), {
+              name: denied ? 'PushDeniedError' : 'PushError',
+            }),
+            { workspaceId, branch: entry.handle.branch },
+          );
+        }
+
+        return { pushed: true };
+      });
+    },
+
+    /** C4. Open the PR. Argv form (findings 28/29) — the title is untrusted input. */
+    async openPullRequest(input: OpenPullRequestInput): Promise<OpenPullRequestResult> {
+      const entry = requireWorkspace(input.workspaceId);
+      const ctx = Context.current();
+      return traced('openPullRequest', { workspaceId: input.workspaceId }, async () => {
+        ctx.heartbeat({ stage: 'opening-pr' });
+        const created = await provision.execInWorkspace(
+          entry.handle,
+          [
+            'gh', 'pr', 'create',
+            '--title', input.title,
+            '--body', input.body ?? 'Opened by a sandboxed agent via Temporal.',
+            '--head', entry.handle.branch,
+          ],
+          { idleTimeoutMs: 300_000 },
+        );
+
+        if (created.exitCode !== 0) {
+          toApplicationFailure(
+            Object.assign(new Error(`gh pr create failed: ${tail(created.tail, 500)}`), {
+              name: 'PullRequestError',
+            }),
+            { workspaceId: input.workspaceId, branch: entry.handle.branch },
+          );
+        }
+
+        const prUrl = created.tail.trim().split('\n').find((line) => line.startsWith('http'));
+        const prNumber = prUrl ? Number(prUrl.split('/').pop()) : undefined;
+
+        const payload: OpenPullRequestResult = {
+          prUrl,
+          prNumber: Number.isFinite(prNumber) ? prNumber : undefined,
+        };
+        assertPayloadSize(payload, 'openPullRequest');
+        return payload;
+      });
+    },
+
     /* ------------------------------------------------------------------ *
      * D1-D3 — teardown (§6.4).
      *
@@ -642,151 +956,6 @@ export function createActivities(deps: ActivityDeps) {
       }
     },
 
-    /**
-     * Pinned. Runs a coding agent in the live sandbox.
-     *
-     * This is where the four seams between Sandcastle and Temporal meet:
-     *
-     *  1. CANCELLATION — Temporal's `cancellationSignal` IS an AbortSignal and
-     *     Sandcastle's `run()` takes one, so it passes straight through. A
-     *     cancelled workflow kills the agent process and its hooks.
-     *
-     *  2. LIVENESS — `onAgentStreamEvent` fires per token; each one heartbeats.
-     *     The SDK throttles to 80% of heartbeatTimeout, so calling at token
-     *     frequency is safe. A hung agent now fails in minutes rather than
-     *     holding a slot until startToClose.
-     *
-     *  3. RESUME-ON-RETRY — the heartbeat payload carries the agent's
-     *     sessionId. On retry we read it back from `info.heartbeatDetails` and
-     *     hand it to `resumeSession`, so the agent CONTINUES its conversation
-     *     instead of restarting from the prompt.
-     *
-     *  4. TYPED RESULTS — the caller's schema is applied to the tagged block,
-     *     and only the parsed object is returned.
-     */
-    async runAgent(input: RunAgentInput): Promise<RunAgentResult> {
-      const entry = registry.lookup(input.workspaceId);
-      if (!entry) throw sandboxLost(input.workspaceId, uniqueTaskQueue());
-
-      const ctx = Context.current();
-      await mkdir(deps.logRoot, { recursive: true });
-      const logPath = path.join(
-        deps.logRoot,
-        `${input.workspaceId}-agent-${ctx.info.attempt}.log`,
-      );
-
-      // Seam 3. Two sources, in priority order:
-      //   - input.resumeSession: the WORKFLOW threading context across loop
-      //     iterations, so a second attempt knows what the first one did
-      //   - heartbeatDetails: an activity RETRY picking up where it died
-      const previous = ctx.info.heartbeatDetails as AgentCheckpoint | undefined;
-      const requestedSession = input.resumeSession ?? previous?.sessionId;
-
-      // Resume requires the session JSONL on THIS host. After a re-provision
-      // onto a different worker it will not be there, and passing a missing id
-      // fails the run. Degrade to a fresh conversation instead: the commits are
-      // on the branch either way (invariant 1), so continuity is a bonus, not a
-      // requirement.
-      let resumeSession: string | undefined;
-      if (requestedSession) {
-        const { findClaudeSessionOnHost } = await legacySandcastle();
-        const found = await findClaudeSessionOnHost(requestedSession).catch(() => undefined);
-        if (found?.path) {
-          resumeSession = requestedSession;
-          console.log(
-            `[runAgent] attempt ${ctx.info.attempt}: resuming session ${resumeSession} ` +
-              `(prior attempt reached iteration ${previous?.iteration ?? '?'})`,
-          );
-        } else {
-          console.warn(
-            `[runAgent] session ${requestedSession} is not on this host — ` +
-              `starting a fresh conversation. Prior commits remain on the branch.`,
-          );
-        }
-      }
-
-      const checkpoint: AgentCheckpoint = {
-        sessionId: resumeSession,
-        iteration: previous?.iteration ?? 0,
-        commitCount: previous?.commitCount ?? 0,
-        updatedAt: Date.now(),
-      };
-
-      // Phase 1 migrated provisioning and teardown, not the agent (migration
-      // doc §12). A workspace built by A3/A4 has no Sandcastle sandbox to run
-      // an agent in, and shimming one would provision a second worktree behind
-      // the workflow's back. Fail loudly instead — Phase 2 replaces this whole
-      // activity with B1/B4 on the first-party runtime.
-      if (!entry.legacySandbox || !deps.agent) {
-        throw Object.assign(
-          new Error(
-            `runAgent is the superseded Sandcastle path and this workspace does not use it. ` +
-              `Call runIteration (renderPrompt + invokeAgent) instead.`,
-          ),
-          { name: 'ConfigDirError' }, // non-retryable: retrying cannot supply an agent
-        );
-      }
-
-      try {
-        const result = await entry.legacySandbox.run({
-          agent: deps.agent,
-          promptFile: input.promptFile,
-          promptArgs: input.promptArgs,
-          // resumeSession is incompatible with maxIterations > 1, so the
-          // WORKFLOW owns the iteration loop. Each iteration is then its own
-          // activity and lands in event history as an auditable step.
-          maxIterations: 1,
-          resumeSession,
-          signal: ctx.cancellationSignal, // Seam 1.
-          idleTimeoutSeconds: input.idleTimeoutSeconds ?? 600,
-          logging: {
-            type: 'file',
-            path: logPath, // Full transcript stays here (invariant 3).
-            onAgentStreamEvent: (event) => {
-              // Seam 2.
-              checkpoint.iteration = event.iteration;
-              checkpoint.updatedAt = Date.now();
-              ctx.heartbeat(checkpoint);
-            },
-          },
-        });
-
-        // Capture the session id as soon as it exists so the NEXT attempt can
-        // resume even if this one dies before returning.
-        const sessionId = result.iterations.at(-1)?.sessionId ?? resumeSession;
-        const commitShas = result.commits.map((commit) => commit.sha);
-        checkpoint.sessionId = sessionId;
-        checkpoint.commitCount = commitShas.length;
-        ctx.heartbeat(checkpoint);
-
-        const output = input.output
-          ? await extractTagged(result.stdout, {
-              tag: input.output.tag,
-              schema: resolveSchema(input.output.schemaName),
-            })
-          : undefined;
-
-        const payload: RunAgentResult = {
-          commitShas,
-          sessionId,
-          logPath: result.logFilePath ?? logPath,
-          completionSignal: result.completionSignal,
-          output,
-        };
-
-        // Invariant 3, enforced rather than assumed.
-        assertPayloadSize(payload, 'runAgent');
-        return payload;
-      } catch (error) {
-        toApplicationFailure(error, {
-          workspaceId: input.workspaceId,
-          branch: entry.handle.branch,
-          logPath,
-          // Carried so the retry can resume even though this attempt failed.
-          sessionId: checkpoint.sessionId,
-        });
-      }
-    },
 
     /**
      * Pinned. Pushes the branch and opens a PR.
