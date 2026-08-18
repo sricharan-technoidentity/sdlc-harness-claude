@@ -160,7 +160,7 @@ describe('credential handling (findings 20/21)', () => {
     try {
       await expect(
         ensureRepo({ repoUrl: 'https://github.com/nonexistent-org/nope.git', repoRoot: '/tmp/x' }),
-      ).rejects.toSatisfy((error: Error) => !error.message.includes('ghp_'));
+      ).rejects.toSatisfy((error: unknown) => !String((error as Error).message).includes('ghp_'));
     } finally {
       if (previous === undefined) delete process.env.GH_TOKEN;
       else process.env.GH_TOKEN = previous;

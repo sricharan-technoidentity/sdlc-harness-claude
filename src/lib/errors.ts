@@ -1,15 +1,22 @@
 /**
- * Error translation between Sandcastle and Temporal.
+ * Error classification for Temporal's retry policy.
  *
- * Sandcastle errors are Effect `TaggedError`s and most are NOT exported from
- * the package (see docs/sandcastle-api-notes.md), so `instanceof` is not
- * available to us. We match on the tag/name instead and re-throw as
- * `ApplicationFailure` with an explicit `type`, which is the string Temporal's
- * `retry.nonRetryableErrorTypes` actually compares against.
+ * These are OUR error classes now. The previous version of this file matched on
+ * the string tags of ~25 unexported Effect `TaggedError`s from Sandcastle,
+ * because `instanceof` was not available across that boundary — a translation
+ * table that existed purely to cope with somebody else's internals. Owning the
+ * runtime removes the reason for it; what remains is a deliberate decision about
+ * which failures are worth another attempt.
  *
- * Without this translation every sandbox failure looks the same to the retry
- * policy: a bad cwd would be retried three times exactly like a flaky
- * container start.
+ * Matching is still on `name` rather than `instanceof`, and that is intentional:
+ * `type` on an `ApplicationFailure` is a STRING, and it is the string that
+ * Temporal's `retry.nonRetryableErrorTypes` compares against. Keeping the class
+ * name and the wire value identical means the workflow-side lists and these sets
+ * cannot drift apart silently.
+ *
+ * §13 rule 4: retryable versus non-retryable is a decision, not a default. Every
+ * class in §8.6 appears in exactly one set below, and anything unclassified logs
+ * a warning so the table grows from evidence rather than guesswork.
  */
 import { ApplicationFailure } from '@temporalio/common';
 
@@ -19,47 +26,59 @@ export const SANDBOX_LOST = 'SandboxLostError';
 export const APPROVAL_REJECTED = 'ApprovalRejectedError';
 
 /**
- * Sandcastle failures that will never succeed on retry. Retrying these burns
- * a container start and ~30s to arrive at the same answer.
+ * Failures that will never succeed on retry. Each costs a container start and
+ * ~30s to arrive at the same answer, three times.
  */
 const NON_RETRYABLE_TAGS = new Set([
-  'CwdError', // bad or missing host repo directory, or an unusable worktree mount
-  'ConfigDirError', // malformed .sandcastle config
-  'InitError', // provider could not initialise at all
-  'PromptError', // prompt file missing or malformed
-  'ValidationError', // caller passed something structurally invalid
-  'InvalidArgumentError',
-  // A missing image is a deployment mistake. Three attempts pull the same
-  // nothing and cost three container starts to say so.
+  // A misconfigured worker should fail loudly on the first attempt. Covers a bad
+  // host repo directory AND an unusable worktree mount (a Windows/drvfs path, or
+  // a rootless uid that owns nothing in the bind mount).
+  'CwdError',
+  // The prompt template is missing or malformed. It will not appear.
+  'PromptError',
+  // A missing image is a deployment mistake; three attempts pull the same nothing.
   'ImageNotFoundError',
-  // The token cannot write to this remote. No number of retries grants it
-  // access, and retrying buries the real cause — a credential scope problem —
-  // under three identical 403s.
+  // Retrying a broken MCP configuration cannot fix the configuration.
+  'McpStartupError',
+  // No credentials, or an interactive login the worker cannot complete. Phase 0
+  // measured this as a HANG rather than an error, which is why it is caught by a
+  // pre-flight and must never be retried into a second four-hour timeout.
+  'AgentAuthError',
+  // The captured session is not on this worker. Asking again does not move it;
+  // the caller degrades to a fresh conversation instead.
+  'SessionNotFoundError',
+  // The token cannot write to this remote. No number of retries grants access,
+  // and retrying buries the real cause — a credential scope problem — under
+  // three identical 403s.
   'PushDeniedError',
+  // Structural problems with what a caller passed.
+  'ValidationError',
+  'InvalidArgumentError',
+  'ConfigDirError',
+  // Retried once by the WORKFLOW's attempt loop, never by Temporal: re-reading
+  // the same transcript yields the same failure, whereas the next iteration
+  // feeds the failure back into the prompt and is a genuinely different input.
+  'StructuredOutputError',
+  // A pinned activity whose worker is gone. Retrying the same dead queue cannot help.
+  SANDBOX_LOST,
+  APPROVAL_REJECTED,
 ]);
 
 /**
- * Failures that are genuinely worth another attempt: transient infrastructure,
- * or an agent that stalled and may not stall again.
+ * Failures genuinely worth another attempt: transient infrastructure, or an
+ * agent that stalled and may not stall again.
  */
 const RETRYABLE_TAGS = new Set([
+  // The agent went quiet. It may not next time.
   'AgentIdleTimeoutError',
+  // Container start is the flakiest step in the chain.
   'ContainerStartTimeoutError',
-  'DockerError',
-  'PodmanError',
-  // Ours, from runtime/worktree.ts. Usually a transient index.lock from a
-  // concurrent git process on the same clone.
+  // Usually a transient index.lock from a concurrent git process on the clone.
   'WorktreeError',
+  // Generic subprocess failure from runtime/exec.ts.
   'ExecError',
-  'WorktreeTimeoutError',
-  'GitSetupTimeoutError',
-  'CommitCollectionTimeoutError',
-  'MergeToHostTimeoutError',
-  'HookTimeoutError',
-  'SyncInTimeoutError',
   'NetworkError',
-  // Ours, from publishBranch. A push or PR creation can fail on a transient
-  // network blip or a brief remote outage, so both are worth another attempt.
+  // A push or PR creation can fail on a network blip or a brief remote outage.
   'PushError',
   'PullRequestError',
 ]);
@@ -97,7 +116,7 @@ export function toApplicationFailure(error: unknown, context: Record<string, unk
   if (!nonRetryable && !RETRYABLE_TAGS.has(tag)) {
     // Surfaces unclassified failures in the worker log so this table can grow
     // from evidence rather than guesswork.
-    console.warn(`[errors] unclassified sandcastle error "${tag}" — defaulting to retryable`);
+    console.warn(`[errors] unclassified error "${tag}" — defaulting to retryable`);
   }
 
   throw ApplicationFailure.create({
@@ -130,7 +149,7 @@ export function redact(text: string): string {
     .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+/g, 'eyJ***');
 }
 
-/** Pull the reference-shaped fields Sandcastle attaches to its richer errors. */
+/** Pull the reference-shaped fields our richer errors attach. */
 function extractSafeFields(error: unknown): Record<string, unknown> {
   if (typeof error !== 'object' || error === null) return {};
   const source = error as Record<string, unknown>;
