@@ -1,22 +1,18 @@
 /**
  * Error classification for Temporal's retry policy.
  *
- * These are OUR error classes now. The previous version of this file matched on
- * the string tags of ~25 unexported Effect `TaggedError`s from Sandcastle,
- * because `instanceof` was not available across that boundary — a translation
- * table that existed purely to cope with somebody else's internals. Owning the
- * runtime removes the reason for it; what remains is a deliberate decision about
- * which failures are worth another attempt.
+ * Matching is on `name` rather than `instanceof`, and that is intentional:
+ * `type` on an `ApplicationFailure` is a STRING — the class name and the wire
+ * value are kept identical so the two cannot drift apart.
  *
- * Matching is still on `name` rather than `instanceof`, and that is intentional:
- * `type` on an `ApplicationFailure` is a STRING, and it is the string that
- * Temporal's `retry.nonRetryableErrorTypes` compares against. Keeping the class
- * name and the wire value identical means the workflow-side lists and these sets
- * cannot drift apart silently.
+ * Classification is carried by the FAILURE ITSELF (`ApplicationFailure`'s
+ * `nonRetryable` flag), not by the workflow-side retry policy. Temporal honours
+ * the flag regardless of `nonRetryableErrorTypes`, so workflow code must NOT
+ * duplicate this table — a duplicated list drifts from it silently.
  *
- * §13 rule 4: retryable versus non-retryable is a decision, not a default. Every
- * class in §8.6 appears in exactly one set below, and anything unclassified logs
- * a warning so the table grows from evidence rather than guesswork.
+ * Retryable versus non-retryable is a decision, not a default. Anything
+ * unclassified logs a warning so the table grows from evidence rather than
+ * guesswork.
  */
 import { ApplicationFailure } from '@temporalio/common';
 
@@ -24,6 +20,8 @@ import { ApplicationFailure } from '@temporalio/common';
 export const SANDBOX_LOST = 'SandboxLostError';
 /** Raised when a reviewer rejects the change. Terminal by definition. */
 export const APPROVAL_REJECTED = 'ApprovalRejectedError';
+/** Raised when the branch no longer holds the commits that were approved. */
+export const APPROVAL_MISMATCH = 'ApprovalMismatchError';
 
 /**
  * Failures that will never succeed on retry. Each costs a container start and
@@ -40,8 +38,8 @@ const NON_RETRYABLE_TAGS = new Set([
   'ImageNotFoundError',
   // Retrying a broken MCP configuration cannot fix the configuration.
   'McpStartupError',
-  // No credentials, or an interactive login the worker cannot complete. Phase 0
-  // measured this as a HANG rather than an error, which is why it is caught by a
+  // No credentials, or an interactive login the worker cannot complete. This was
+  // measured as a HANG rather than an error, which is why it is caught by a
   // pre-flight and must never be retried into a second four-hour timeout.
   'AgentAuthError',
   // The captured session is not on this worker. Asking again does not move it;
@@ -62,6 +60,9 @@ const NON_RETRYABLE_TAGS = new Set([
   // A pinned activity whose worker is gone. Retrying the same dead queue cannot help.
   SANDBOX_LOST,
   APPROVAL_REJECTED,
+  // Publishing anything but the reviewed commits is a policy violation, not a
+  // transient condition — retrying publishes the same mismatch.
+  APPROVAL_MISMATCH,
 ]);
 
 /**
@@ -97,7 +98,7 @@ export function errorTag(error: unknown): string {
 }
 
 /**
- * Re-throw a Sandcastle error as a Temporal `ApplicationFailure`.
+ * Re-throw any error as a Temporal `ApplicationFailure`, classified.
  *
  * `details` deliberately carries only references — a session id, a branch, a
  * preserved worktree path. Never the agent's output. (Invariant 3: failure
@@ -121,9 +122,10 @@ export function toApplicationFailure(error: unknown, context: Record<string, unk
 
   throw ApplicationFailure.create({
     type: tag,
-    // Finding 21: `message` lands in event history exactly like `details`, but
-    // nothing guarded it and the audit script never scanned it. A failed clone
-    // or fetch puts the credentialed remote URL straight into this string.
+    // `message` lands in event history exactly like `details` — and a failed
+    // clone or fetch puts the credentialed remote URL straight into it. The
+    // credential helper keeps tokens out of URLs; redact() is the backstop for
+    // everything else that can embed one.
     message: redact(`${tag}: ${message}`),
     nonRetryable,
     details: [sanitiseDetails({ ...context, ...extractSafeFields(error) })],
@@ -166,18 +168,32 @@ function extractSafeFields(error: unknown): Record<string, unknown> {
   return out;
 }
 
-/** Last line of defence: truncate anything unexpectedly large before it ships. */
+/**
+ * Last line of defence: redact and truncate before anything ships.
+ *
+ * Recurses — details are serialized whole into event history, so a token
+ * nested one level deep is exactly as exposed as one at the top. Depth is
+ * capped against pathological shapes.
+ */
 function sanitiseDetails(details: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(details)) {
-    if (typeof value === 'string') {
-      const safe = redact(value);
-      out[key] = safe.length > 1_000 ? `${safe.slice(0, 1_000)}…[truncated]` : safe;
-    } else {
-      out[key] = value;
-    }
+  return sanitiseValue(details, 0) as Record<string, unknown>;
+}
+
+function sanitiseValue(value: unknown, depth: number): unknown {
+  if (typeof value === 'string') {
+    const safe = redact(value);
+    return safe.length > 1_000 ? `${safe.slice(0, 1_000)}…[truncated]` : safe;
   }
-  return out;
+  if (depth > 4) return '[truncated]';
+  if (Array.isArray(value)) return value.map((item) => sanitiseValue(item, depth + 1));
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = sanitiseValue(entry, depth + 1);
+    }
+    return out;
+  }
+  return value;
 }
 
 export function sandboxLost(workspaceId: string, taskQueue: string): ApplicationFailure {

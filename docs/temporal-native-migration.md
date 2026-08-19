@@ -83,10 +83,10 @@ main loop, one file at a time.**
 
 | Driver | Evidence |
 |---|---|
-| Sandcastle is pre-1.0 and moving | Pinned to `0.12.0` exactly; `docs/runtime-notes.md` must be re-verified on every bump |
+| Sandcastle is pre-1.0 and moving | Pinned to `0.12.0` exactly; the Sandcastle API surface was recorded in `docs/runtime-notes.md` (removed at cutover — the runtime is now first-party in `src/lib/runtime/*`) |
 | The seams we need are already ours | Cancellation, heartbeats, resume, and typed output are all bridged by hand in `activities.ts`; the library adds an opaque layer *between* two systems we control |
 | The error taxonomy doesn't fit | ~20 unexported Effect `TaggedError`s matched by string tag — no `instanceof`, no types, translation table in `errors.ts` exists solely to cope |
-| The findings cluster at the boundary | Findings 13–16, 20–22, 27–30 in `docs/Findings.md` live in or around Sandcastle's internals, which we cannot change |
+| The findings cluster at the boundary | Findings 13–16, 20–22, 27–30 in the prior `Findings.md` ledger (removed at cutover; status assessed in `docs/code-review-2026-08.md`) lived in or around Sandcastle's internals, which we cannot change |
 | The feature set we use is a small slice | One sandbox provider, one agent, one branch strategy (`branch`), one run mode (AFK, single-iteration) — the rest is surface we carry but never call |
 | **We want Podman, not Docker** | Rootless-by-default, daemonless, no Docker Desktop dependency; Sandcastle's `docker()` provider assumes the Docker CLI/daemon |
 | **We want Kiro CLI, not Claude Code** | Headless mode (`kiro-cli chat --no-interactive --trust-all-tools`), API-key auth (`KIRO_API_KEY`), native Windows support since CLI 2.0 — a better fit for this machine and for CI-style automation |
@@ -572,7 +572,7 @@ Replace the ~25 matched-by-string Effect tags with our own small class set (same
 | `scripts/build-image.ts` | `podman build` |
 | `scripts/audit-history.ts` | Unchanged (works against the local server through the client API) |
 | `test/` | Fakes against `SandboxHandle`/`AgentRunner`; new unit tests: Kiro stream parser (golden files from Phase 0), completion token + grace window, idle watchdog, session locate/rewrite, exec tail bound, podman argv/label construction, worktree dirty-preserve, connection local profile |
-| `docs/runtime-notes.md` | Superseded banner → `docs/runtime-notes.md` after cutover |
+| `docs/runtime-notes.md` | Removed at cutover — the runtime is now first-party in `src/lib/runtime/*` |
 | `docs/AGENT_CONTEXT.md`, `README.md`, `docs/*.md` | Updated alongside (Cloud→local dev server, Docker→Podman, Claude→Kiro; "four seams" → "four properties") |
 | `.gitignore` | Add `.temporal/` |
 
@@ -582,7 +582,7 @@ Replace the ~25 matched-by-string Effect tags with our own small class set (same
 
 Carried over from the prior revision (all still valid), plus the Podman-specific gains:
 
-| Finding (docs/Findings.md) | Fix that falls out |
+| Finding (removed `Findings.md` ledger) | Fix that falls out |
 |---|---|
 | 14 — queue name collides across restarts (pid 1 in containers) | `affinity.ts` uses a per-boot UUID |
 | 15 — reaper's `kill(pid, 0)` liveness meaningless in containers | Label query (`sdlc.owner=<bootId>`) + boot-id liveness; **Podman's daemonless storage makes the label set the single source of truth** |
@@ -692,7 +692,8 @@ Every implementer-touching rule in one place:
 - The approval gate, the test-gate-on-exit-code principle, the report-schema pattern.
 - The two pipelines' *behaviour* — the proof of reuse must not be touched by the migration.
 - The prompt files (modulo any Kiro-specific phrasing discovered in Phase 0), the demo's
-  intent, and `docs/Findings.md` as the ledger of record.
+  intent, and the finding-status record in `docs/code-review-2026-08.md` (the prior
+  `Findings.md` ledger has been removed).
 
 ---
 
@@ -705,7 +706,7 @@ Every implementer-touching rule in one place:
 | 3 | Container name prefix | `sdlc-agent-*`; reaper matches **labels**, never names |
 | 4 | Env rename | `SANDCASTLE_IMAGE` → `AGENT_IMAGE`, one release of back-compat; `CONTAINER_BIN=podman` new |
 | 5 | Interactive Kiro TUI | Drop — no TTY on a worker |
-| 6 | Wire-compatible activity names | **No longer a constraint** — the §6 decomposition renames everything, and we target the local dev server with no parked production workflows to replay. Cloud redeployment later implies Worker Versioning as its own work item (unchanged from deployment.md) |
+| 6 | Wire-compatible activity names | **No longer a constraint** — the §6 decomposition renames everything, and we target the local dev server with no parked production workflows to replay. Cloud redeployment later implies Worker Versioning as its own work item |
 | 7 | Keep Temporal Cloud config path in `connection.ts`? | **Yes**, as an explicit profile — the enterprise path (Bedrock/Vertex-era concerns aside) will want it back |
 | 8 | `invokeAgent` startToClose at 4h | Provisional. If Phase 2 fixtures show typical runs ≪ 1h, tighten to reduce blast radius of a wedged run |
 

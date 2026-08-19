@@ -9,6 +9,10 @@
  * That shared Map is the whole point — it is why the unique queue must exist.
  */
 import { NativeConnection, Worker } from '@temporalio/worker';
+// @temporalio/proto is CommonJS, and Node cannot statically detect
+// `temporal` as a named export from it — a named ESM import typechecks and
+// then throws SyntaxError at boot. The default import is module.exports.
+import protos from '@temporalio/proto';
 import path from 'node:path';
 import { uniqueTaskQueue } from '#lib/affinity';
 import { createActivities } from '#lib/activities';
@@ -43,14 +47,7 @@ export interface DrainPolicy {
 }
 
 /**
- * The intended drain policy: let a healthy run finish, cut off a wedged one.
- *
- * NOT IN EFFECT TODAY. These values are passed to Worker.create() as
- * shutdownGraceTime/shutdownForceTime, and they are the right values — but the
- * SIGTERM handler in run() exits before the SDK can honour them. Fixing that is
- * open work; see docs/aws-verification.md F4 for two failed attempts and the
- * evidence from each. Kept here rather than deleted so the policy decision
- * survives, and so the fix is a change to one function instead of a rediscovery.
+ * The drain policy: let a healthy run finish, cut off a wedged one.
  *
  * 600s is not an arbitrary round number — it is the same bound the runtime
  * applies to agent idleness (`AgentIdleTimeoutError`). An agent still making
@@ -59,11 +56,10 @@ export interface DrainPolicy {
  * container teardown, so the worker gives up deliberately rather than being
  * killed mid-cleanup.
  *
- * Callers deploying this elsewhere should revisit both numbers together with
- * systemd's TimeoutStopSec (see deploy/aws/sdlc-worker.service), which must
- * exceed `forceMs` — otherwise systemd SIGKILLs the process before it can
- * abandon cleanup on its own terms, and the containers become crash-orphans for
- * the next boot's reaper.
+ * Callers deploying under systemd should revisit both numbers together with
+ * TimeoutStopSec, which must exceed `forceMs` — otherwise systemd SIGKILLs the
+ * process before it can abandon cleanup on its own terms, and the containers
+ * become crash-orphans for the next boot's reaper.
  */
 export function drainPolicy(): DrainPolicy {
   return { graceMs: 600_000, forceMs: 660_000 };
@@ -81,6 +77,14 @@ export interface AgentWorkerOptions {
   agentRunner?: AgentRunner;
   repoRoot?: string;
   logRoot?: string;
+  /**
+   * Concurrent activity executions per worker. Temporal's default (100) assumes
+   * cheap tasks; the unit of work here is a running container, so set this to
+   * what the host can actually hold. Applies to both queues.
+   */
+  maxConcurrentActivities?: number;
+  /** Concurrent workflow task executions on the shared-queue worker. */
+  maxConcurrentWorkflowTasks?: number;
 }
 
 export interface AgentWorkers {
@@ -95,16 +99,25 @@ export async function createAgentWorkers(
   const logRoot = path.resolve(options.logRoot ?? process.env.AGENT_LOG_ROOT ?? './logs');
 
   // Before serving anything: collect containers left behind by workers that
-  // died without cleaning up. Ownership is now a container LABEL rather than a
-  // pid-keyed file on disk, so this is a query against podman's own storage
-  // (findings 15/16). Runs at startup, before this worker has created anything
-  // of its own, so every sdlc container carrying a foreign owner id is an
-  // orphan by construction.
-  const reaped = await reapOrphans();
+  // died without cleaning up. Ownership is a container LABEL, so this is a
+  // query against podman's own storage; liveness of a foreign owner is
+  // established by asking Temporal whether the owner's pinned queue still has
+  // a poller — the only source of truth that cannot go stale with a process.
+  const { TaskQueueKind, TaskQueueType } = protos.temporal.api.enums.v1;
+  const reaped = await reapOrphans({
+    isWorkerAlive: async (taskQueue) => {
+      const description = await options.connection.workflowService.describeTaskQueue({
+        namespace: options.namespace,
+        taskQueue: { name: taskQueue, kind: TaskQueueKind.TASK_QUEUE_KIND_NORMAL },
+        taskQueueType: TaskQueueType.TASK_QUEUE_TYPE_ACTIVITY,
+      });
+      return (description.pollers?.length ?? 0) > 0;
+    },
+  });
   if (reaped > 0) console.log(`[worker] reaped ${reaped} orphaned container(s) from dead workers.`);
 
   const activities = createActivities({
-    // The first-party agent (phase 2). Effort and model come from the
+    // The first-party agent. Effort and model come from the
     // environment so a fleet can be retuned without a redeploy.
     agentRunner:
       options.agentRunner ??
@@ -115,20 +128,25 @@ export async function createAgentWorkers(
         // do. Better to fail the run and say so.
         requireMcpStartup: true,
       }),
-    repoRoot: path.resolve(options.repoRoot ?? process.env.WORKTREE_ROOT ?? './worktrees'),
+    // REPO_ROOT is the honest name: it holds the host clones, and worktrees
+    // live under `<repoRoot>/.worktrees`. WORKTREE_ROOT is read as a legacy
+    // alias — it named the thing it indirectly placed, not the thing it set.
+    repoRoot: path.resolve(
+      options.repoRoot ?? process.env.REPO_ROOT ?? process.env.WORKTREE_ROOT ?? './worktrees',
+    ),
     logRoot,
 
     // Secrets reach the agent HERE and only here: they land in the container's
     // environment, never in a prompt, never in an activity result, and so never
     // in a Temporal payload (invariant 3).
-    image: process.env.AGENT_IMAGE ?? process.env.SANDCASTLE_IMAGE ?? 'sdlc-agent:latest',
+    image: process.env.AGENT_IMAGE ?? 'sdlc-agent:latest',
     containerEnv: {
       KIRO_API_KEY: process.env.KIRO_API_KEY,
       GH_TOKEN: process.env.GH_TOKEN,
     },
     // Rootless podman maps a bare --user through a user namespace onto a subuid
     // that owns nothing in the bind mount, so the container must run as the
-    // HOST uid with --userns=keep-id (docs/phase0-findings.md 0b2). On Windows
+    // HOST uid with --userns=keep-id. On Windows
     // there is no meaningful host uid, and the mount is unusable for git
     // anyway — runtime/podman.ts rejects that configuration explicitly.
     containerUser:
@@ -136,19 +154,9 @@ export async function createAgentWorkers(
         ? { uid: process.getuid(), gid: process.getgid() }
         : undefined,
 
-    // Supply an agent binary the image does not ship. Exists because the real
-    // Kiro CLI cannot be installed without credentials, so the fleet can be
-    // exercised end-to-end against scripts/dummy-kiro.mjs. Unset in production,
-    // where the image carries the agent.
-    containerMounts: process.env.AGENT_BIN_MOUNT?.trim()
-      ? [
-          {
-            source: process.env.AGENT_BIN_MOUNT.trim(),
-            target: '/usr/local/bin/kiro-cli',
-            readOnly: true,
-          },
-        ]
-      : undefined,
+    // No agent binary mount: the image carries the real Kiro CLI (installed by
+    // docker/Containerfile.agent), authenticated by the KIRO_API_KEY injected
+    // above.
   });
 
   const drain = options.drain ?? drainPolicy();
@@ -161,6 +169,8 @@ export async function createAgentWorkers(
     activities,
     shutdownGraceTime: drain.graceMs,
     shutdownForceTime: drain.forceMs,
+    maxConcurrentActivityTaskExecutions: options.maxConcurrentActivities,
+    maxConcurrentWorkflowTaskExecutions: options.maxConcurrentWorkflowTasks,
   });
 
   // No workflowsPath: this worker only serves pinned activities, so it needs no
@@ -172,6 +182,7 @@ export async function createAgentWorkers(
     activities,
     shutdownGraceTime: drain.graceMs,
     shutdownForceTime: drain.forceMs,
+    maxConcurrentActivityTaskExecutions: options.maxConcurrentActivities,
   });
 
   const stopReaper = registry.startReaper();
@@ -179,52 +190,44 @@ export async function createAgentWorkers(
   return {
     uniqueTaskQueue: uniqueQueue,
     async run() {
-      // SIGTERM stops this worker PROMPTLY. It does not drain.
+      // SIGTERM/SIGINT initiate a DRAIN, not an exit.
       //
-      // Do not read the drainPolicy() values above as a promise that in-flight
-      // agent runs are allowed to finish — they are not, today. Two attempts to
-      // make them are recorded in docs/aws-verification.md F4; both produced a
-      // worker that logged a 600-second drain and then killed the agent inside
-      // one second, which is worse than not claiming to drain at all.
+      // Worker.shutdown() stops polling immediately and then lets in-flight
+      // activities run out the grace window (drainPolicy, above). The two
+      // run() promises resolve when the drain completes — or reject with
+      // GracefulShutdownPeriodExpiredError past the force deadline, in which
+      // case the finally below still runs. The two failure modes this
+      // replaces: exiting before the SDK could honour the grace values (the
+      // handler raced run()), and closing workspaces under live activities
+      // (registry.closeAll() before the drain).
       //
-      // What this costs: a planned stop (rolling deploy, instance refresh,
-      // scale-in) discards in-flight runs. It costs re-work, never the work —
-      // the commits are on agent/<workflowId>, so the workflow re-provisions and
-      // completes (invariant 1, proven by the Gate 3 termination drill). The
-      // bill is a fresh clone, a fresh container, a restarted agent
-      // conversation, and the ~3m45s heartbeat detection before recovery starts.
-      //
-      // Closing workspaces explicitly is the part that does matter: containers
-      // outlive this process otherwise, and a crash-orphan is only collected by
-      // the next worker's startup reaper.
-      const shutdown = async (signal: string) => {
+      // What a cancelled run costs when grace expires: re-work, never the
+      // work — the commits are on agent/<workflowId>, so the workflow
+      // re-provisions and completes (invariant 1).
+      const shutdown = (signal: string) => {
         console.log(
-          `\n[worker] ${signal} — stopping; closing ${registry.size()} workspace(s). ` +
-            `In-flight agent runs are NOT drained (see docs/aws-verification.md F4).`,
+          `\n[worker] ${signal} — draining: no new work, in-flight activities have ` +
+            `${Math.round(drain.graceMs / 1000)}s to finish (${registry.size()} workspace(s) open).`,
         );
         stopReaper();
-        await registry.closeAll();
-        process.exit(0);
+        shared.shutdown();
+        pinned.shutdown();
       };
-      process.once('SIGINT', () => void shutdown('SIGINT'));
-      process.once('SIGTERM', () => void shutdown('SIGTERM'));
+      process.once('SIGINT', () => shutdown('SIGINT'));
+      process.once('SIGTERM', () => shutdown('SIGTERM'));
 
       try {
         await Promise.all([shared.run(), pinned.run()]);
       } finally {
+        // Only reached after the drain: containers of activities still in
+        // flight were cancelled by Core first (grace expiry), so nothing live
+        // is pulled from under a running agent here. What remains — stopped
+        // containers, worktrees — is collected so a planned stop leaves no
+        // orphans for the next boot's reaper.
         stopReaper();
         await registry.closeAll();
+        await options.connection.close();
       }
     },
   };
 }
-
-/**
- * Previous name. Kept for one release so an out-of-tree worker entry point does
- * not break on upgrade; removed at phase 4 with the Sandcastle dependency.
- */
-export const createSandcastleWorkers = createAgentWorkers;
-
-/** Previous names, kept for one release alongside createSandcastleWorkers. */
-export type SandcastleWorkerOptions = AgentWorkerOptions;
-export type SandcastleWorkers = AgentWorkers;

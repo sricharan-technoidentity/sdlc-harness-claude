@@ -14,7 +14,7 @@ import * as worktree from '#lib/runtime/worktree';
 import type { SandboxHandle } from '#lib/runtime/provision';
 
 /**
- * Provisioning is no longer one atomic step (§6.1 splits it into A3/A4/A5), so
+ * Provisioning is no longer one atomic step (it splits into A3/A4/A5), so
  * the registry has to represent a workspace that exists but is not yet usable.
  * Without this, the idle sweeper and D3 disagree about whether a half-built
  * workspace is garbage: the sweeper sees an entry nothing has touched and
@@ -38,6 +38,15 @@ const workspaces = new Map<string, WorkspaceEntry>();
  */
 const IDLE_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
 const SWEEP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+
+/**
+ * How long a workspace may sit in `provisioning` before the sweeper stops
+ * protecting it. A4/A5 take seconds; an entry older than this is not being
+ * built, it was ABANDONED mid-build (the provisioning activity failed and the
+ * workflow moved on), and skipping it forever would leak its container until
+ * worker restart.
+ */
+const PROVISIONING_BUDGET_MS = 15 * 60 * 1000; // 15 minutes
 
 export function register(handle: SandboxHandle): void {
   const now = Date.now();
@@ -64,8 +73,15 @@ export function lookup(workspaceId: string): WorkspaceEntry | undefined {
   return entry;
 }
 
-export function has(workspaceId: string): boolean {
-  return workspaces.has(workspaceId);
+/**
+ * Activity-level liveness. `lookup` advances the clock only at activity START,
+ * so a four-hour agent run would otherwise read as "idle for one hour" and be
+ * swept from under itself. Long-running activities call this as they
+ * heartbeat: idle means no live work, not no work recently started.
+ */
+export function touch(workspaceId: string): void {
+  const entry = workspaces.get(workspaceId);
+  if (entry) entry.lastUsedAt = Date.now();
 }
 
 /** D3 — drop the entry. Closes the trace A3 opened. Idempotent. */
@@ -75,10 +91,6 @@ export function unregister(workspaceId: string): void {
 
 export function size(): number {
   return workspaces.size;
-}
-
-export function ids(): string[] {
-  return [...workspaces.keys()];
 }
 
 /**
@@ -109,16 +121,26 @@ export async function teardown(workspaceId: string): Promise<{ preservedWorktree
  * Start the idle sweeper. Returns a stop function; the worker calls it on
  * shutdown so the process can exit.
  */
-export function startReaper(idleMs = IDLE_TIMEOUT_MS, intervalMs = SWEEP_INTERVAL_MS): () => void {
+export function startReaper(
+  idleMs = IDLE_TIMEOUT_MS,
+  intervalMs = SWEEP_INTERVAL_MS,
+  provisioningBudgetMs = PROVISIONING_BUDGET_MS,
+): () => void {
   const timer = setInterval(() => {
-    const cutoff = Date.now() - idleMs;
+    const now = Date.now();
+    const cutoff = now - idleMs;
+    const provisioningCutoff = now - provisioningBudgetMs;
     for (const [workspaceId, entry] of workspaces) {
       // A workspace still being built has not been "used" yet; collecting it
-      // here would race the activity that is provisioning it.
-      if (entry.state === 'provisioning') continue;
+      // here would race the activity that is provisioning it. The protection
+      // expires with the provisioning budget; past it the entry obeys the
+      // ordinary idle rule, so an abandoned build cannot leak past the idle
+      // timeout. (A4's own startToClose is an hour, so a 15-minute budget
+      // cannot race a legitimately slow container start.)
+      if (entry.state === 'provisioning' && entry.createdAt > provisioningCutoff) continue;
       if (entry.lastUsedAt < cutoff) {
         console.warn(
-          `[registry] reaping idle workspace ${workspaceId} (idle ${Math.round((Date.now() - entry.lastUsedAt) / 60_000)}m)`,
+          `[registry] reaping idle workspace ${workspaceId} (idle ${Math.round((now - entry.lastUsedAt) / 60_000)}m)`,
         );
         void teardown(workspaceId).catch((error) => {
           console.error(`[registry] failed to reap ${workspaceId}:`, error);

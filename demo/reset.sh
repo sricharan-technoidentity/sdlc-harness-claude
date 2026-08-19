@@ -1,47 +1,55 @@
 #!/usr/bin/env bash
 # Return to a clean pre-demo state between takes.
 #
-# Does NOT rebuild the fleet — that takes ~4 minutes and you do not want to
-# discover you need it mid-session. If segment 5 terminated a worker, run
-# `WORKERS=2 ./deploy/aws/provision.sh` yourself and wait.
+# Closes the agent's pull requests and confirms the seeded bug is still on main.
+# Branches are workflow-scoped, so previous runs never collide with a retake —
+# only the open PRs and a merged fix need undoing.
 set -uo pipefail
 # shellcheck disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+load_env
 
 banner "RESET"
-set -a; . ./.env 2>/dev/null; set +a
 
-step "Closing open agent PRs on the fixture"
-# Guard the parse: a malformed snippet here returns empty, which reads as
-# "nothing open" and silently leaves stale PRs up during a take.
-RAW=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
-  "https://api.github.com/repos/heinz-evil-inc/sdlc-personal/pulls?state=open")
-OPEN=$(printf '%s' "$RAW" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const a=JSON.parse(s);console.log(a.map(p=>p.number).join(" "))})') || {
-  bad "could not list PRs — check GH_TOKEN"; exit 1; }
+if [ -z "${GH_TOKEN:-}" ]; then bad "GH_TOKEN empty — cannot reach the fixture"; exit 1; fi
+
+step "Closing open pull requests on ${FIXTURE}"
+# Guard the parse: a malformed response here returns empty, which reads as
+# "nothing open" and would silently leave stale PRs up during a take.
+RAW=$(gh_api GET "/repos/${FIXTURE}/pulls?state=open")
+OPEN=$(printf '%s' "$RAW" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+  try{console.log(JSON.parse(s).map(p=>p.number).join(" "))}catch(e){process.exit(1)}})') || {
+  bad "could not list pull requests — check GH_TOKEN"; exit 1; }
+
 if [ -z "$OPEN" ]; then
   ok "none open"
 else
   for n in $OPEN; do
-    curl -sS -X PATCH -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-      "https://api.github.com/repos/heinz-evil-inc/sdlc-personal/pulls/$n" \
-      -d '{"state":"closed"}' >/dev/null && ok "closed #$n"
+    gh_api PATCH "/repos/${FIXTURE}/pulls/$n" '{"state":"closed"}' >/dev/null && ok "closed #$n"
   done
 fi
 
 step "Verifying the seeded bug is still on main"
-BUG=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
-  "https://api.github.com/repos/heinz-evil-inc/sdlc-personal/contents/src/money.js?ref=main" \
+BUG=$(gh_api GET "/repos/${FIXTURE}/contents/src/money.js?ref=main" \
   | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
-      const c=Buffer.from(JSON.parse(s).content,"base64").toString();
-      console.log(c.includes("length: ways }, () => base")?"present":"MISSING")})')
-if [ "$BUG" = "present" ]; then ok "bug present — the agent has something to fix"
-else bad "bug missing from main — the demo has no work to do"; fi
+      try{const c=Buffer.from(JSON.parse(s).content,"base64").toString();
+      console.log(c.includes("Math.floor(totalCents / ways)")?"present":"MISSING")}
+      catch(e){console.log("UNREADABLE")}})')
+case "$BUG" in
+  present) ok "bug present — the agent has something to fix" ;;
+  MISSING) bad "bug missing from main — a previous take was merged. Revert it on the
+       fixture before recording; the demo has no work to do otherwise." ;;
+  *)       bad "could not read src/money.js — check GH_TOKEN scope" ;;
+esac
 
-step "Fleet"
-IDS=$(instances); COUNT=$(echo "$IDS" | wc -w | tr -d ' ')
-if [ "$COUNT" -ge 2 ]; then ok "${COUNT} workers running"
-else bad "only ${COUNT} worker(s) — run: WORKERS=2 ./deploy/aws/provision.sh (~4 min)"; fi
+step "Local containers left behind"
+LEFT=$("${CONTAINER_BIN:-podman}" ps -a --filter "label=sdlc.owner" --format "{{.ID}}" 2>/dev/null | wc -l | tr -d ' ')
+if [ "$LEFT" = "0" ]; then
+  ok "none"
+else
+  note "${LEFT} sdlc container(s) still present"
+  note "The next worker boot reaps them by label — no action needed unless you are"
+  note "short on disk."
+fi
 
-echo
-note "Branches are workflow-scoped, so previous runs never collide with a retake."
 echo

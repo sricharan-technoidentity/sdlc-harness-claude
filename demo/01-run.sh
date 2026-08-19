@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# Segment 3 — issue to pull request, with a durable human gate.
+# Issue -> pull request, with a durable human gate. The whole demo.
+#
+# Nothing here is simulated. The workflow runs on the local Temporal dev server,
+# the agent runs in a Podman container, and the pull request that appears at the
+# end is real.
 set -uo pipefail
 # shellcheck disable=SC1091
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+load_env
 
-REPO_URL="https://github.com/heinz-evil-inc/sdlc-personal"
 LOG="${TMPDIR:-/tmp}/demo-run.log"; : > "$LOG"
+ISSUE="${DEMO_ISSUE:-1}"
+TITLE="${DEMO_TITLE:-splitAmount() drops remainder cents}"
 
-banner "3. ISSUE -> PULL REQUEST"
+banner "ISSUE -> PULL REQUEST"
 
 step "The bug on main"
 echo
@@ -20,24 +26,25 @@ echo
 note "splitAmount(100, 3) returns [33,33,33] — one cent vanishes."
 pause
 
-step "Start the workflow (this machine is only a client)"
-( npm run start -- --issue 1 --repo "$REPO_URL" \
-    --title "splitAmount() drops remainder cents" > "$LOG" 2>&1 ) &
+step "Start the workflow"
+( npm run start -- --issue "$ISSUE" --repo "$FIXTURE_URL" --title "$TITLE" > "$LOG" 2>&1 ) &
 
 WFID=""
 for _ in $(seq 1 20); do
   WFID=$(grep -oE 'issue-[0-9]+' "$LOG" | head -1); [ -n "$WFID" ] && break; sleep 2
 done
-[ -z "$WFID" ] && { bad "could not start"; cat "$LOG"; exit 1; }
+[ -z "$WFID" ] && { bad "could not start — is the worker running?"; cat "$LOG"; exit 1; }
 echo
 grep -E '^started|^watch' "$LOG" | sed 's/^/    /'
 echo
-note "The client's job is done. Everything from here runs on the fleet."
+note "The client's job is done. Everything from here is durable server state."
 echo "$WFID" > "${TMPDIR:-/tmp}/demo-wfid"
 
 step "Live progress via the status Query"
+# A Query reads workflow state without appending to history, so polling it is
+# free. Signals are the opposite — every one is a permanent audit record.
 LAST=""
-for _ in $(seq 1 90); do
+for _ in $(seq 1 180); do
   S=$(wf_field "$WFID" stage)
   A=$(wf_field "$WFID" attempt)
   if [ "$S" != "$LAST" ] && [ -n "$S" ]; then
@@ -48,9 +55,9 @@ for _ in $(seq 1 90); do
   sleep 2
 done
 echo
-note "provisioning  clones the PRIVATE repo, authenticated from Secrets Manager"
-note "implementing  agent running inside the ECR container"
-note "testing       harness runs npm test and trusts the EXIT CODE"
+note "provisioning  clones the repo and cuts a worktree on agent/<workflowId>"
+note "implementing  the Kiro CLI running inside a Podman container"
+note "testing       the harness runs npm test and trusts the EXIT CODE,"
 note "              not the agent's own claim that its tests pass"
 pause
 
@@ -68,21 +75,24 @@ pause
 step "Approve — this is a Temporal Signal, recorded in history"
 npm run approve -- --workflow-id "$WFID" 2>&1 | grep -v '^>' | sed 's/^/    /'
 
-for _ in $(seq 1 40); do
+for _ in $(seq 1 60); do
   S=$(wf_field "$WFID" stage)
   printf "    [%s]  stage=%s\n" "$(date -u +%T)" "$S"
   case "$S" in done|failed) break ;; esac
   sleep 5
 done
+
 echo
 step "The pull request"
-set -a; . ./.env 2>/dev/null; set +a
-curl -sS -H "Authorization: Bearer $GH_TOKEN" \
-  "https://api.github.com/repos/heinz-evil-inc/sdlc-personal/pulls?state=open" \
-  | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
-      JSON.parse(s).forEach(p=>console.log(`    #${p.number}  ${p.title}\n    ${p.html_url}\n    branch: ${p.head.ref}`))})'
 echo
-note "Opened by gh running INSIDE the sandbox — the token never exists on the host."
+open_prs | while read -r num url branch; do
+  echo "    #${num}  ${url}"
+  echo "    branch: ${branch}"
+done
+echo
+note "Opened by gh running INSIDE the container — the token was never on this host."
+note "The branch is agent/<workflowId>: the commits are the durable artifact,"
+note "and the worktree they came from is just a cache."
 echo
 echo "    workflow id: $WFID"
 echo

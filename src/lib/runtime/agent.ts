@@ -6,7 +6,7 @@
  * the previous design ended up with a translation table for somebody else's
  * unexported error tags. A Claude adapter stays POSSIBLE here; none is ported
  * now, because porting a provider nobody calls is speculative work against a
- * moving target (migration doc §15 decision 1).
+ * moving target.
  *
  * Everything crossing this boundary is a reference or a count. The transcript
  * goes to `logPath` on the worker's disk and never into a return value
@@ -39,7 +39,7 @@ export interface AgentInvocation {
    *
    * `session` fires the moment a session id becomes known — the caller
    * heartbeats it immediately so a retry can resume even if this attempt dies
-   * before returning (risk register item 6).
+   * before returning.
    */
   onEvent?: (event: AgentEvent) => void;
 }
@@ -64,7 +64,7 @@ export interface AgentRunner {
   /**
    * Prove the agent can actually run before committing to a four-hour ceiling.
    *
-   * This is not defensive padding. Phase 0 measured a Kiro CLI with no
+   * This is not defensive padding. A Kiro CLI with no
    * credentials opening an interactive login and blocking forever rather than
    * exiting non-zero, which an activity cannot distinguish from a long,
    * healthy run. Failing here, fast and non-retryably, is the only place that

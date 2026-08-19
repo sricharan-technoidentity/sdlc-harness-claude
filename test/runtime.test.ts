@@ -1,7 +1,7 @@
 /**
  * First-party runtime: the guards that replace Sandcastle's internals.
  *
- * Each block here corresponds to a finding or a risk-register item that the
+ * Each block here corresponds to a real failure mode that the
  * migration is supposed to fix. They are cheap to get subtly wrong and
  * expensive to notice in production, which is the same reason invariants.test.ts
  * exists.
@@ -12,7 +12,7 @@ import { assertMountablePath, parseContainerList } from '#lib/runtime/podman';
 import { redact } from '#lib/errors';
 import { __setBootIdForTest, __setUniqueTaskQueueForTest, bootId, uniqueTaskQueue } from '#lib/affinity';
 
-describe('RollingTail (finding 30 — bound MEMORY, not just the result)', () => {
+describe('RollingTail (bounds MEMORY, not just the result)', () => {
   it('keeps only the budget, however much is written through it', () => {
     const tail = new RollingTail(100);
     for (let i = 0; i < 10_000; i++) tail.push(Buffer.from(`line ${i}\n`));
@@ -39,7 +39,7 @@ describe('RollingTail (finding 30 — bound MEMORY, not just the result)', () =>
   });
 });
 
-describe('assertMountablePath (risk register item 12, corrected by phase 0)', () => {
+describe('assertMountablePath', () => {
   it('rejects a Windows drive path', () => {
     expect(() => assertMountablePath('C:\\Users\\me\\worktrees')).toThrow(/Windows filesystem/);
   });
@@ -83,7 +83,7 @@ describe('assertMountablePath (risk register item 12, corrected by phase 0)', ()
 const fakePat = `github_pat_${'1'.repeat(22)}`;
 const fakeAnthropic = `sk-ant-${'api03-'}${'abcdefghijklmnop'}`;
 
-describe('redact (finding 21 — ApplicationFailure.message was unguarded)', () => {
+describe('redact (ApplicationFailure.message is not exempt)', () => {
   it('strips credentials from a clone URL', () => {
     const token = `ghp_${'a'.repeat(20)}`;
     const message = redact(`fatal: could not read https://x-access-token:${token}@github.com/o/r.git`);
@@ -132,7 +132,7 @@ describe('execStream', () => {
     expect(lines).toContain('to-stderr');
   });
 
-  it('swallows onLine errors (risk register item 10 — a throwing heartbeat must not truncate the run)', async () => {
+  it('swallows onLine errors — a throwing heartbeat must not truncate the run', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const result = await execStream(process.execPath, ['-e', 'console.log("x");console.log("y")'], {
       onLine: () => {
@@ -160,7 +160,7 @@ describe('execStream', () => {
     ).rejects.toThrow(/No output/);
   });
 
-  it('does NOT fire while output keeps arriving (risk register item 3)', async () => {
+  it('does NOT fire while output keeps arriving', async () => {
     const result = await execStream(
       process.execPath,
       ['-e', 'let n=0;const t=setInterval(()=>{console.log(n++);if(n>6){clearInterval(t)}},50)'],
@@ -171,7 +171,7 @@ describe('execStream', () => {
   });
 });
 
-describe('affinity (finding 14 — pid is 1 inside a container)', () => {
+describe('affinity (pid is 1 inside a container)', () => {
   it('derives the queue from a per-boot id, not the pid', () => {
     __setUniqueTaskQueueForTest(undefined);
     __setBootIdForTest(undefined);
@@ -199,7 +199,7 @@ describe('affinity (finding 14 — pid is 1 inside a container)', () => {
   });
 });
 
-describe('parseContainerList (phase 4 P4-b — the reaper was inert)', () => {
+describe('parseContainerList (labels are JSON, not k=v)', () => {
   // Shape podman 4.9.3 actually emits for `ps --format json`.
   const json = JSON.stringify([
     {

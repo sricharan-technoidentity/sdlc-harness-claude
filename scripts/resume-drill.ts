@@ -17,12 +17,10 @@
  *
  *   npm run drill:resume -- <repo-path>
  *
- * WHAT THIS PROVES, AND WHAT IT DOES NOT. Against the real Kiro CLI it proves
- * resume works. Against scripts/dummy-kiro.mjs (AGENT_BIN_MOUNT) it proves the
- * capture/restore PLUMBING works against the store contract in
- * runtime/session.ts — a contract that is assumed, not measured, because no
- * authenticated Kiro run has ever been captured. Read a green result here
- * accordingly.
+ * WHAT THIS PROVES. Run against the real Kiro CLI in the image (it needs a
+ * real KIRO_API_KEY), a green result proves resume genuinely works: run 2 can
+ * only recall the number if B3 restored run 1's session store into a fresh
+ * container.
  */
 import { MockActivityEnvironment } from '@temporalio/testing';
 import path from 'node:path';
@@ -37,17 +35,12 @@ if (!repoUrl) {
   process.exit(1);
 }
 
-const agentBinMount = process.env.AGENT_BIN_MOUNT?.trim();
-
 const activities = createActivities({
   agentRunner: kiro({ effort: process.env.AGENT_EFFORT, model: process.env.AGENT_MODEL }),
   repoRoot: path.resolve(process.env.WORKTREE_ROOT ?? './worktrees'),
   logRoot: path.resolve(process.env.AGENT_LOG_ROOT ?? './logs'),
   image: process.env.AGENT_IMAGE ?? 'sdlc-agent:latest',
   containerEnv: { KIRO_API_KEY: process.env.KIRO_API_KEY, GH_TOKEN: process.env.GH_TOKEN },
-  containerMounts: agentBinMount
-    ? [{ source: agentBinMount, target: '/usr/local/bin/kiro-cli', readOnly: true }]
-    : undefined,
   containerUser:
     process.getuid && process.getgid ? { uid: process.getuid(), gid: process.getgid() } : undefined,
 });
@@ -80,7 +73,7 @@ const branch = `agent/resume-drill-${Date.now()}`;
 
 console.log(`secret : ${secret}`);
 console.log(`branch : ${branch}`);
-console.log(`agent  : ${agentBinMount ? `mounted from ${agentBinMount}` : 'from the image'}\n`);
+console.log(`agent  : from the image\n`);
 
 let first: string | undefined;
 let second: string | undefined;

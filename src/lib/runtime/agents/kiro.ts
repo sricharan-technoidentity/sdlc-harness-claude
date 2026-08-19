@@ -1,29 +1,30 @@
 /**
  * Kiro CLI, headless.
  *
- * The whole integration surface is one command (migration doc §4.1):
+ * The whole integration surface is one command:
  *
  *   kiro-cli chat --no-interactive --trust-all-tools "<prompt>"
  *
  * Every flag used here was verified against a real `kiro-cli chat --help`
  * (CLI 2.18.1) rather than taken from the plan — including
  * `--require-mcp-startup`, whose help text states exit code 3 verbatim. What is
- * NOT verified is the shape of the output: §4.2 items 1, 4 and 5 need an
- * authenticated run, and none has been captured. So this file assumes as little
+ * NOT verified is the shape of the output: that needs an authenticated run, and
+ * none has been captured. So this file assumes as little
  * as possible about the stream:
  *
  *   - it never requires a structured event format; it scans lines as text
- *   - it works whether output arrives incrementally or all at once at exit
- *     (risk register item 13), because the caller heartbeats on a timer as well
+ *   - it works whether output arrives incrementally or all at once at exit,
+ *     because the caller heartbeats on a timer as well
  *     as on lines
  *   - it tolerates non-agent chatter, since --no-interactive still writes
- *     warnings to stdout (risk register item 14)
+ *     warnings to stdout
  *
  * When real fixtures exist, the token scan and session parsing here are what
  * they should be tested against.
  */
 import * as podman from '#lib/runtime/podman';
 import { strippedContent } from '#lib/runtime/exec';
+import { SANDBOX_LOST } from '#lib/errors';
 import {
   AgentAuthError,
   McpStartupError,
@@ -44,7 +45,7 @@ export const COMPLETION_TOKEN = '<promise>COMPLETE</promise>';
  * servers can hold stdout open well past the last thing the agent itself said.
  * Cutting the stream at the token truncates their output; waiting for EOF can
  * hang on one that never closes. So: wait, but not indefinitely, and reset the
- * wait on anything further (risk register item 2).
+ * wait on anything further.
  */
 const COMPLETION_GRACE_MS = 60_000;
 
@@ -78,7 +79,7 @@ class KiroRunner implements AgentRunner {
    *
    * `--list-sessions` is read-only and should answer immediately. On an
    * unauthenticated CLI it does not: it opens an SSO device-code login and
-   * spins forever (docs/phase0-findings.md). That difference — answers quickly
+   * spins forever. That difference — answers quickly
    * versus does not answer — is the check. It needs no knowledge of where
    * credentials live, which is good, because that is exactly the thing that
    * differs between an API key and a cached SSO session.
@@ -87,6 +88,15 @@ class KiroRunner implements AgentRunner {
     const probe = await podman.exec(containerId, [BIN, 'chat', '--list-sessions', '--format', 'json'], {
       idleTimeoutMs: PREFLIGHT_TIMEOUT_MS,
     }).catch((error: unknown) => ({ exitCode: -1, tail: String(error), lines: 0 }));
+
+    // A dead container is not an auth problem — and AgentAuthError is
+    // non-retryable, so misclassifying it here would kill a recoverable run.
+    if (podman.isContainerGone(probe)) {
+      throw Object.assign(
+        new Error(`Container ${containerId.slice(0, 12)} is gone; re-provision from the branch.`),
+        { name: SANDBOX_LOST },
+      );
+    }
 
     if (probe.exitCode === 0) return;
 
@@ -117,9 +127,9 @@ class KiroRunner implements AgentRunner {
    *
    * A single argv argument is capped at 128 KB and prompts carry issue bodies
    * and previous failure output, so passing one directly is a size bomb waiting
-   * for a big ticket (risk register item 1). Whether the real CLI accepts a
-   * bare stdin prompt is §4.2 item 3 and still unanswered, so this uses the
-   * fallback the plan specifies either way: render to a file, and let the
+   * for a big ticket. Whether the real CLI accepts a
+   * bare stdin prompt is still unanswered, so this uses the fallback that works
+   * either way: render to a file, and let the
    * container read it.
    */
   private buildCommand(invocation: AgentInvocation): string {
@@ -142,8 +152,11 @@ class KiroRunner implements AgentRunner {
     let completionSignal: string | undefined;
     let linesSeen = 0;
 
-    // The grace window runs on our own controller so it can end the exec
-    // without looking like a cancellation to the caller.
+    // The grace window ends the STREAM, not the container. It is wired as the
+    // soft signal: firing it resolves the exec as a completed run and leaves
+    // the container alone. Routing it through the hard `signal` instead would
+    // reject the run AND SIGKILL the container — turning an agent that said
+    // COMPLETE into a lost sandbox whose retry then fails on the dead container.
     const graceController = new AbortController();
     let graceTimer: NodeJS.Timeout | undefined;
     const armGrace = () => {
@@ -152,14 +165,13 @@ class KiroRunner implements AgentRunner {
       graceTimer.unref?.();
     };
 
-    const signal = anySignal([invocation.signal, graceController.signal]);
-
     const result = await podman
-      .exec(containerId(invocation), command, {
+      .exec(invocation.containerId, command, {
         shell: true,
         logPath: invocation.logPath,
         idleTimeoutMs: invocation.idleTimeoutMs,
-        signal,
+        signal: invocation.signal,
+        softSignal: graceController.signal,
         onLine: (line) => {
           linesSeen += 1;
           const content = strippedContent(line);
@@ -189,7 +201,7 @@ class KiroRunner implements AgentRunner {
         if (graceTimer) clearTimeout(graceTimer);
       });
 
-    // Buffered output (§4.2 item 1, unresolved) means the per-line scan above
+    // Buffered output means the per-line scan above
     // never ran during the process — everything arrives at once at the end. The
     // tail is bounded, so this is a second look at what we kept, not a re-read
     // of the whole stream.
@@ -197,6 +209,17 @@ class KiroRunner implements AgentRunner {
       completionSignal = COMPLETION_TOKEN;
     }
     if (!sessionId) sessionId = parseSessionId(result.tail);
+
+    // The container dying mid-run is sandbox loss, not an agent failure.
+    if (podman.isContainerGone(result)) {
+      throw Object.assign(
+        new Error(
+          `Container ${invocation.containerId.slice(0, 12)} died mid-run (exit ${result.exitCode}); ` +
+            `re-provision from the branch.`,
+        ),
+        { name: SANDBOX_LOST },
+      );
+    }
 
     if (result.exitCode === 3 && this.options.requireMcpStartup) {
       throw new McpStartupError(
@@ -206,9 +229,10 @@ class KiroRunner implements AgentRunner {
     }
 
     return {
-      // A grace-window cutoff is a completed run, not a failure: the agent said
-      // it was done and only a subprocess was still holding the pipe.
-      exitCode: graceController.signal.aborted && completionSignal ? 0 : result.exitCode,
+      // A grace-window cutoff resolves the exec as a completed run (exit 0)
+      // already: the agent said it was done and only a subprocess was still
+      // holding the pipe.
+      exitCode: result.exitCode,
       sessionId,
       completionSignal,
       logPath: invocation.logPath,
@@ -217,14 +241,10 @@ class KiroRunner implements AgentRunner {
   }
 }
 
-function containerId(invocation: AgentInvocation): string {
-  return invocation.containerId;
-}
-
 /**
  * Best-effort session id extraction.
  *
- * Kiro's real headless output shape is §4.2 item 2 and unverified, so this
+ * Kiro's real headless output shape is unverified, so this
  * accepts the plausible spellings rather than committing to one. Returning
  * undefined is safe: a missing session id costs conversation continuity on the
  * next attempt, never work, because the commits are on the branch (invariant 1).
@@ -244,18 +264,4 @@ export function parseSessionId(text: string): string | undefined {
 /** Single-quote for POSIX sh. */
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-/** Abort when any input signal aborts. `AbortSignal.any` is not in Node 22 LTS. */
-function anySignal(signals: (AbortSignal | undefined)[]): AbortSignal {
-  const controller = new AbortController();
-  for (const signal of signals) {
-    if (!signal) continue;
-    if (signal.aborted) {
-      controller.abort();
-      break;
-    }
-    signal.addEventListener('abort', () => controller.abort(), { once: true });
-  }
-  return controller.signal;
 }

@@ -18,8 +18,6 @@ gap, and each exposes exactly the seams needed to connect them. This repo is tha
 | `docker/` | The agent sandbox image (`Containerfile.agent`). |
 | `test/` | 86 tests; no container engine or Cloud credentials needed. |
 | `scripts/` | Drills (`drill:agent`, `drill:resume`), the event-history audit, the bundle check. |
-| `deploy/aws/` | Provision / teardown for the EC2 fleet: ECR image by digest, Secrets Manager, zero-inbound security group. **Verified on the pre-migration stack only** — not re-verified against Podman. |
-| `demo/` | A rehearsed five-segment live demo: runbook, preflight, driver scripts. |
 | `docs/` | Deployment guide, security review, AWS verification (4 gates, 5 findings), migration record and phase findings. |
 
 ---
@@ -96,8 +94,9 @@ libraries; owning the runtime turned them into behaviour enforced in code we can
 | Resume | `run({ resumeSession })` | `info.heartbeatDetails` | `drill:resume` — agent recalls a secret across runs |
 | Typed results | tagged block + schema | activity return value | report extracted and schema-validated |
 
-Seam mechanics and the API deltas they navigate:
-[docs/runtime-notes.md](docs/runtime-notes.md).
+Seam mechanics and the API deltas they navigate: see `src/lib/runtime/*` and
+[`docs/phase0-findings.md`](docs/phase0-findings.md) for the first-party runtime's
+measured behaviour.
 
 ---
 
@@ -213,7 +212,7 @@ The rows below are illustrations of that shape — a starting point, not a catal
 |---|---|---|---|
 | Issue → PR | Ticket filed | Agent fixes · human gate · PR | **Built** — `issueToPr` |
 | CVE / advisory remediation | Scanner alert (Dependabot, Snyk) | Fan-out per repo · pre-check · auto-approve manifest-only | **Built** — `remediateFleet` |
-| Dependency bump | Schedule | Single-repo run, tests as the gate | Sketched in [docs/deployment.md](docs/deployment.md); one prompt file away |
+| Dependency bump | Schedule | Single-repo run, tests as the gate | One prompt file away |
 | Migration sweep (deprecated API, lint rule, framework) | One-off kickoff | Same fan-out as CVE, different prompt | Pattern proven; prompt to write |
 | Flaky-test / coverage backfill | CI signal | Agent per failing suite | Pattern proven; prompt to write |
 | Scheduled hygiene (docs drift, TODO sweeps) | Temporal cron schedule | Any of the above, on a timer | Temporal-native; nothing new needed |
@@ -222,7 +221,7 @@ The rows below are illustrations of that shape — a starting point, not a catal
 
 | SDLC touchpoint | How it connects |
 |---|---|
-| Ticketing (Jira, GitHub Issues) | Any language starts a workflow — `client.start_workflow("issueToPr", …, task_queue="sdlc-agents")`. Consumers install nothing ([deployment.md](docs/deployment.md), Model B). |
+| Ticketing (Jira, GitHub Issues) | Any language starts a workflow — `client.start_workflow("issueToPr", …, task_queue="sdlc-agents")`. Consumers install nothing. |
 | Security scanning | The alert payload becomes `remediateFleet` input. |
 | Code review | Agent work **always** lands as a PR on a branch — existing branch protection and CI stay the enforcement point. Nothing merges without them. |
 | Change management | The approval Signal *is* the change record: reviewer, timestamp, decision, in event history. |
@@ -340,7 +339,7 @@ Each proves one property against real infrastructure. The scripts narrate themse
 | Resume really resumes | `npm run drill:resume -- <repo>` | Run 2 recalls a secret number told only to run 1 — the conversation continued via `heartbeatDetails`, not restarted |
 | Worker loss | `kill -9` the worker mid-run, restart it | Workflow re-provisions the same branch on the new worker; commits survive; orphaned containers reaped at startup |
 | Cancellation | `temporal workflow cancel` mid-run | Container gone in seconds; teardown runs under `CancellationScope.nonCancellable`; dirty worktrees preserved for inspection |
-| Instance loss (cloud) | [demo/RUNBOOK.md](demo/RUNBOOK.md) segment 5 | Hard-terminate the EC2 host mid-run → PR still lands |
+| Instance loss (cloud) | Hard-terminate the host mid-run → PR still lands (proven on the pre-migration AWS fleet) |
 
 ---
 
@@ -382,23 +381,25 @@ and Node's `imports` field is the one mechanism all three understand natively. I
 `scripts/check-bundle.ts` prints the exact `webpackConfigHook` fallback.
 
 At scale, the unit of reuse is a **task queue**, not a package — other teams start workflows against
-your fleet from any language, installing nothing. See [docs/deployment.md](docs/deployment.md),
-Model B.
+your fleet from any language, installing nothing.
 
 ---
 
-## Deployment, verification, demo
+## Deployment, verification
 
-The whole system has been deployed to AWS and verified there — not just on a laptop:
+The pre-migration stack (Sandcastle + Docker + Claude Code + Temporal Cloud) was deployed
+to AWS and verified there — not just on a laptop. Those verification docs have been
+removed at the Podman/Kiro cutover; what remains is:
 
 | What | Where |
 |---|---|
-| Who runs what, stateful-worker constraints, must/should/consider before production | [docs/deployment.md](docs/deployment.md) |
-| The 4 verification gates and 5 findings (F1 egress vs apt · F2 private-repo fetch auth · F3 holder visibility · F4 drain · F5 template self-clobber) | [docs/aws-verification.md](docs/aws-verification.md) |
-| Provision / teardown scripts: ECR image by digest, Secrets Manager, zero-inbound SG, SSM access (pre-migration stack; Podman deployment is a separate decision) | [deploy/aws/](deploy/aws/) |
-| A five-segment, fully rehearsed live demo with narration | [demo/RUNBOOK.md](demo/RUNBOOK.md) |
+| Current-stack review: invariants, findings status, docs contradictions | [docs/code-review-2026-08.md](docs/code-review-2026-08.md) |
+| Migration record: Sandcastle → first-party runtime, Docker → Podman, Claude → Kiro, Cloud → local dev server | [docs/temporal-native-migration.md](docs/temporal-native-migration.md) |
+| Phase 0 environment characterization (Podman, Kiro, local dev server) | [docs/phase0-findings.md](docs/phase0-findings.md) |
 
-Two of the five findings were real bugs invisible on a developer machine. Deploying *was* the test.
+The current runtime is rootless Podman + Kiro CLI + local Temporal dev server. Fleet
+deployment on Podman is a separate decision (nested user namespaces, where orchestration
+state lives) — see `docs/enterprise.md`.
 
 ---
 
@@ -438,7 +439,7 @@ pinned activities go nowhere and the test hangs. That is affinity behaving corre
 | Limitation | Consequence | More |
 |---|---|---|
 | The Kiro CLI install is not version-pinned | The vendor ships an installer, not a versioned artifact URL — `kiro-cli --version` in a built image is the only record | open |
-| Workers do not drain on SIGTERM | A planned stop discards in-flight runs. Costs **re-work, never work** — commits are on the branch, so runs re-provision and complete | [aws-verification](docs/aws-verification.md) F4: three failed fixes and the next debugging step |
+| Workers do not drain on SIGTERM | A planned stop discards in-flight runs. Costs **re-work, never work** — commits are on the branch, so runs re-provision and complete | finding 13 in [`docs/code-review-2026-08.md`](docs/code-review-2026-08.md) |
 | Cross-host resume is impossible | Session JSONL is host-local; after host loss the conversation restarts. Commits survive | |
 | One clone per repo per worker | A large monorepo across many workers wants a shared cache or bare mirror | |
 | Container-in-container | Containerised workers need rootless Podman nested, or a socket mount; the demo runs workers on the host | |
@@ -454,8 +455,8 @@ exercised. Treat each as an assumption until it has its own gate.
 | Claim | Reality today | Where discussed |
 |---|---|---|
 | **Bedrock (or Vertex) as the model path** — the primary gap. Inference inside your own cloud boundary is what makes this reviewable against production source, and the swap is sketched as one `claudeCode(…, { env: { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION } })` injection point | **Every verified run called `api.anthropic.com` with a consumer API key.** The sketch has never been run — model id mapping, IAM auth from the container, and heartbeat cadence under Bedrock latency are all unproven | [docs/enterprise.md](docs/enterprise.md) — it is item 1 of the suggested order: "blocks review otherwise" |
-| Workflow versioning across a deploy | The 7-day gate guarantees deploys land mid-execution; `patched()` / Worker Versioning is recommended but has never been exercised against a parked workflow | [docs/deployment.md](docs/deployment.md), must-fix list |
-| Scale | Activity concurrency is unbounded (Temporal's default 100 per worker); no host has run more than a handful of concurrent sandboxes, and monorepo clone economics are unmeasured | [docs/deployment.md](docs/deployment.md), must-fix list |
+| Workflow versioning across a deploy | The 7-day gate guarantees deploys land mid-execution; `patched()` / Worker Versioning is recommended but has never been exercised against a parked workflow | [`docs/enterprise.md`](docs/enterprise.md) |
+| Scale | Activity concurrency is unbounded (Temporal's default 100 per worker); no host has run more than a handful of concurrent sandboxes, and monorepo clone economics are unmeasured | [`docs/enterprise.md`](docs/enterprise.md) |
 
 ---
 
@@ -463,10 +464,9 @@ exercised. Treat each as an assumption until it has its own gate.
 
 | Document | One line |
 |---|---|
-| [docs/deployment.md](docs/deployment.md) | Who runs what; what breaks at scale; two consumption models |
-| [docs/aws-verification.md](docs/aws-verification.md) | The EC2 verification: 4 gates, 5 findings, all evidence |
+| [docs/AGENT_CONTEXT.md](docs/AGENT_CONTEXT.md) | The single-source project brief — read this first |
+| [docs/code-review-2026-08.md](docs/code-review-2026-08.md) | Current-stack review: invariants, findings status, docs contradictions |
+| [docs/temporal-native-migration.md](docs/temporal-native-migration.md) | Migration record: Sandcastle → first-party runtime, Docker → Podman, Claude → Kiro, Cloud → local dev server |
+| [docs/phase0-findings.md](docs/phase0-findings.md) | Phase 0 environment characterization (Podman, Kiro, local dev server) |
 | [docs/enterprise.md](docs/enterprise.md) | Security review: gaps, ordered by what decides adoptability |
-| [docs/runtime-notes.md](docs/runtime-notes.md) | SUPERSEDED — the Sandcastle 0.12.0 API surface as verified before removal |
-| [deploy/aws/](deploy/aws/) | Provision, build-image, teardown — the scripts that built the verified fleet |
-| [demo/RUNBOOK.md](demo/RUNBOOK.md) | The live demo: five segments, preflight, narration, retakes |
 | [prompts/](prompts/) | The agent prompts, including the report-schema and "treat as published" rules |

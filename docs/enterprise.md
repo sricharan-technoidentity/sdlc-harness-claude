@@ -199,8 +199,9 @@ painfully:
 1. **Move inference in-boundary** (Bedrock/Vertex, or ZDR terms). Blocks review otherwise.
 2. **Egress allow-list on the container.** One config change, removes most exfiltration risk.
 3. **Authenticated approver identity.** Without it the audit trail does not carry its own weight.
-4. **Bound concurrency, add workflow versioning, pre-build the bundle** — see
-   [deployment.md](deployment.md). Operational, not security, but they will bite first in practice.
+4. **Bound concurrency, add workflow versioning, pre-build the bundle** — operational,
+   not security, but they will bite first in practice. (See the operational findings in
+   [`code-review-2026-08.md`](code-review-2026-08.md).)
 5. **Provenance in history** (model, image digest, prompt hash) and a retention decision.
 6. **Repo allow-listing and per-caller limits** before opening the queue beyond one team.
 

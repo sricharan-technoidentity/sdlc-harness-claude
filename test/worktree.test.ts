@@ -1,5 +1,5 @@
 /**
- * Worktree adoption — the phase 4 gate failure (P4-a).
+ * Worktree adoption.
  *
  * Recovery after worker loss re-provisions the SAME branch. The dead worker
  * usually left its worktree behind, because teardown was addressed to a queue

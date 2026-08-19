@@ -19,7 +19,7 @@ import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 
 /**
- * Per-BOOT identity, not per-pid (finding 14).
+ * Per-BOOT identity, not per-pid.
  *
  * The queue name must be unique to one running process, and pid is not: inside
  * a container the pid is almost always 1, so every containerised worker on the

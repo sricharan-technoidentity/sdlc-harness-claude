@@ -201,9 +201,7 @@ the main reason the migration was worth doing — each is enforced in code we ca
 | `docker/Containerfile.agent` | Agent sandbox image (node:22-bookworm-slim + git, gh, kiro-cli, uid/gid alignment, safe.directory, credential helper) |
 | `scripts/` | `agent-drill.ts`, `resume-drill.ts`, `audit-history.ts`, `build-image.ts`, `check-bundle.ts` |
 | `test/` | `workflow.test.ts`, `invariants.test.ts`, `output.test.ts`, `repo.test.ts`, `fanout.test.ts`, `connection.test.ts`, `runtime.test.ts` — 86 tests, mock-based, no container engine/Cloud |
-| `deploy/aws/` | `provision.sh`, `build-image.sh`, `user-data.sh`, `teardown.sh`, `iam-policy.json`, `sdlc-worker.service` — the verified EC2 fleet |
-| `demo/` | 5-segment live demo: `RUNBOOK.md` + `00-preflight.sh` … `05-durability.sh` + `reset.sh` |
-| `docs/` | `README.md` (root), `Findings.md`, `poc-review.md`, `aws-verification.md`, `deployment.md`, `enterprise.md`, `runtime-notes.md`, `temporal-native-migration.md`, `phase0-findings.md` |
+| `docs/` | `README.md` (root), `AGENT_CONTEXT.md`, `code-review-2026-08.md`, `temporal-native-migration.md`, `phase0-findings.md`, `enterprise.md` |
 
 ---
 
@@ -350,9 +348,10 @@ listed separately because nothing has re-established them here:
 
 ## 9. Open findings (the short list)
 
-Two deep reviews exist: `docs/Findings.md` (40 findings) and `docs/poc-review.md`. The pattern
-across all of them: *reasoning correct in one file, quietly contradicted in another.* Highest-
-impact ones to be aware of:
+The current-stack review is `docs/code-review-2026-08.md`, which also assesses the status
+of the 40 findings from the prior pre-migration review (ledger removed at cutover). The
+recurring pattern: *reasoning correct in one file, quietly contradicted in another.*
+Highest-impact ones to be aware of:
 
 - **1–2:** Recovery re-invokes the whole `body` callback; the approval gate is inside `body`, so
   a worker lost after approval can publish unreviewed work under the earlier approval. The 1h
@@ -431,15 +430,10 @@ providers stay deferred behind the `AgentRunner`/`SandboxHandle` interfaces.
 | Document | One line |
 |---|---|
 | `README.md` (root) | The full overview — read this second after this file |
-| `docs/Findings.md` | 40 findings on the core, current state, headroom, enterprise verdict |
-| `docs/poc-review.md` | Independent POC review; feasibility of the concept |
-| `docs/aws-verification.md` | The EC2 verification: 4 gates, 5 findings (F1–F5), all evidence |
-| `docs/deployment.md` | Who runs what; what breaks at scale; two consumption models |
-| `docs/enterprise.md` | Security review, ordered by what decides adoptability |
-| `docs/runtime-notes.md` | SUPERSEDED. The Sandcastle 0.12.0 API surface as verified before removal — kept as the evidence that justified owning the runtime |
+| `docs/code-review-2026-08.md` | Current-stack review: invariants, findings status, docs contradictions |
 | `docs/temporal-native-migration.md` | The migration record: Sandcastle → first-party runtime, Docker → Podman, Claude → Kiro CLI, Cloud → local dev server, 5 activities → 17 (§10 above) |
 | `docs/phase0-findings.md` | Migration Phase 0 evidence: local-server bootstrap, the Podman mount drill (git-on-drvfs failure), Kiro's missing Windows build, and the deviations they force |
-| `demo/RUNBOOK.md` | The live demo: five segments, preflight, narration |
+| `docs/enterprise.md` | Security review, ordered by what decides adoptability |
 | `prompts/` | Agent prompts, including the report-schema and "treat as published" rules |
 | `docs/.devin/Instructions` | Devin-specific operating rules (separate from this file) |
 

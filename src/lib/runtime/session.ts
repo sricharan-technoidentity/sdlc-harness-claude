@@ -3,15 +3,15 @@
  *
  * WHAT IS MEASURED AND WHAT IS ASSUMED — read this before trusting the file.
  *
- * Measured in Phase 0 against the real CLI (2.18.1):
+ * Measured against the real CLI (2.18.1):
  *   - the state directory is `~/.kiro`
  *   - `chat --list-sessions` is scoped to the CURRENT DIRECTORY, so sessions are
- *     path-keyed and §11 item 4's rewrite concern is real
+ *     path-keyed, which is what makes the cwd rewrite below necessary
  *   - `--format json` exists for that listing, which is what discovery should
  *     use rather than diffing human output
  *   - there are TWO stores, selected by `--session-source v1|v2`
  *
- * ASSUMED, because no authenticated run has ever been captured (§4.2 item 2):
+ * ASSUMED, because no authenticated run has ever been captured:
  *   - the on-disk layout below — one JSON file per session under
  *     `~/.kiro/sessions/`, containing a `cwd` field
  *
@@ -26,7 +26,7 @@
  * construction. The rewrite exists for the case where the store records
  * something host-shaped instead, which is exactly the case that would otherwise
  * fail silently: resume is ignored, the agent starts fresh, and every other
- * signal still says success (§11 item 4).
+ * signal still says success.
  */
 import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';

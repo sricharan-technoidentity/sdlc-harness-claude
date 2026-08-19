@@ -47,6 +47,10 @@ const forbidden: [string, RegExp][] = [
   ['GitHub PAT', /gh[pous]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}/],
   ['JWT / Temporal key', /eyJhbGciOi[A-Za-z0-9_-]{10,}/],
   ['AWS key id', /AKIA[0-9A-Z]{16}/],
+  // A clone URL that carried credentials. The credential helper keeps tokens
+  // out of URLs and redact() is the backstop, but the audit must be able to
+  // catch a regression in either rather than trusting them.
+  ['Credentialed URL', /https?:\/\/[^\s/@]+:[^\s/@]+@/],
   ['Fenced code block', /```/],
   ['Unified diff hunk', /^@@ -\d+/m],
   ['Multi-line source', /\n\s*(function|class|def|import|export)\s+\w/],
@@ -92,6 +96,11 @@ function collectPayloads(node: unknown, out: string[]): void {
           ? Buffer.from(value, 'base64').toString('utf8')
           : Buffer.from(value).toString('utf8');
       if (text.trim()) out.push(text);
+    } else if (key === 'message' && typeof value === 'string') {
+      // Failure messages are NOT payloads — they are plain strings hanging off
+      // the failure structure — but they land in event history exactly the
+      // same way. Decoding only `data` gives a false pass on a leaked URL.
+      if (value.trim()) out.push(value);
     } else {
       collectPayloads(value, out);
     }

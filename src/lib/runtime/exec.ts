@@ -3,25 +3,25 @@
  *
  * Everything else in `runtime/` composes this. Four behaviours here are
  * load-bearing and each exists because its absence produced a real failure
- * mode (finding numbers refer to docs/Findings.md):
+ * mode:
  *
- *  1. ARGV FORM IS PREFERRED (findings 28/29). A shell string interpolating
+ *  1. ARGV FORM IS PREFERRED. A shell string interpolating
  *     caller data is an injection surface; issue titles and branch names are
  *     attacker-adjacent. `shell: true` is retained only for callers that
  *     genuinely need pipes or redirection, and they say so explicitly.
  *
- *  2. OUTPUT IS BOUNDED IN PROCESS MEMORY (finding 30). Keeping the whole
+ *  2. OUTPUT IS BOUNDED IN PROCESS MEMORY. Keeping the whole
  *     stream to slice a tail off the end is the bug — a chatty build can be
  *     hundreds of megabytes. `RollingTail` retains a fixed byte budget and
  *     discards the rest as it arrives; the full stream goes to disk, never to
  *     a payload (invariant 3).
  *
- *  3. THE IDLE WATCHDOG RESETS ON MEANINGFUL OUTPUT (risk register item 3, as
- *     amended). The item says "any output line, parseable or not", and that is
- *     right for the case it was written for: a process that is talking is alive
- *     even when nothing it says is understood.
+ *  3. THE IDLE WATCHDOG RESETS ON MEANINGFUL OUTPUT. The obvious rule is "any
+ *     output line, parseable or not", and that is right for the case it was
+ *     written for: a process that is talking is alive even when nothing it
+ *     says is understood.
  *
- *     Phase 0 measured a case it was not written for. An unauthenticated Kiro
+ *     Measurement found a case it was not written for. An unauthenticated Kiro
  *     CLI does not fail — it opens an interactive SSO login and spins forever,
  *     emitting a continuous progress line. Under "any output resets the timer"
  *     that hang reads as perfect health and burns invokeAgent's four-hour
@@ -29,9 +29,8 @@
  *     after spinner glyphs and ANSI control sequences are stripped, and if it
  *     is not a verbatim repeat of the line before it. Both refinements are
  *     conservative: real work produces varied output.
- *     (docs/phase0-findings.md, "auth is SSO device-code, and failure is a hang")
  *
- *  4. `onLine` ERRORS ARE SWALLOWED (risk register item 10). The callback is
+ *  4. `onLine` ERRORS ARE SWALLOWED. The callback is
  *     usually a Temporal heartbeat. A throwing heartbeat must not kill the
  *     stream reader and turn a healthy run into a truncated one.
  */
@@ -82,8 +81,20 @@ export interface ExecOptions {
   /** Cancellation. On abort, `onAbort` runs first so a container-side kill can land. */
   signal?: AbortSignal;
   /**
+   * Soft abort — the caller considers the work DONE and wants the stream ended,
+   * not the work killed.
+   *
+   * Unlike `signal`, this kills only the local client process and RESOLVES with
+   * what was captured. Nothing is signalled inside the container: the agent
+   * already declared completion (that is the only state a caller arms this
+   * from), and the container belongs to the workspace lifecycle, not to this
+   * stream. Killing the container here would turn a completed run into a lost
+   * sandbox.
+   */
+  softSignal?: AbortSignal;
+  /**
    * Kill the work where it actually runs. A `podman exec` client dies without
-   * taking the in-container process with it (risk register item 5), so the
+   * taking the in-container process with it, so the
    * caller supplies the real kill here.
    */
   onAbort?: () => void | Promise<void>;
@@ -119,7 +130,7 @@ export class AgentIdleTimeoutError extends Error {
  *
  * Holds at most `limit` bytes regardless of how much is written through it,
  * which is the difference between bounding the RESULT and bounding MEMORY.
- * Finding 30 was the latter being missed while the former looked correct.
+ * Missing the latter while the former looks correct is the easy mistake here.
  */
 export class RollingTail {
   private chunks: Buffer[] = [];
@@ -184,11 +195,19 @@ export async function execStream(
     let pending = '';
     let lastMeaningful: string | undefined;
 
+    const outcome = (exitCode: number): ExecOutcome => ({
+      exitCode,
+      tail: tail.toString(totalBytes > (options.tailBytes ?? EXEC_TAIL_BYTES)),
+      lines,
+      logPath: options.logPath,
+    });
+
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
       if (idleTimer) clearTimeout(idleTimer);
       options.signal?.removeEventListener('abort', onAbort);
+      options.softSignal?.removeEventListener('abort', onSoftAbort);
       logStream?.end();
       fn();
     };
@@ -218,6 +237,13 @@ export async function execStream(
       void abortWork();
       child.kill('SIGKILL');
       finish(() => reject(new ExecError(`Cancelled: ${command}`)));
+    }
+
+    // Soft abort: the work is done, only the pipe is still open. Kill the local
+    // client and resolve as a completed run — the container is left running.
+    function onSoftAbort() {
+      child.kill('SIGKILL');
+      finish(() => resolve(outcome(0)));
     }
 
     const emit = (line: string) => {
@@ -263,18 +289,14 @@ export async function execStream(
 
     child.on('close', (code) => {
       if (pending.length > 0) emit(pending);
-      finish(() =>
-        resolve({
-          exitCode: code ?? -1,
-          tail: tail.toString(totalBytes > (options.tailBytes ?? EXEC_TAIL_BYTES)),
-          lines,
-          logPath: options.logPath,
-        }),
-      );
+      finish(() => resolve(outcome(code ?? -1)));
     });
 
     if (options.signal?.aborted) onAbort();
     else options.signal?.addEventListener('abort', onAbort, { once: true });
+
+    if (options.softSignal?.aborted) onSoftAbort();
+    else options.softSignal?.addEventListener('abort', onSoftAbort, { once: true });
 
     armWatchdog();
   });

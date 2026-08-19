@@ -27,7 +27,7 @@ import type { ImplementReport } from '#lib/schemas';
 export * from './cve-workflows.js';
 
 /* ------------------------------------------------------------------ *
- * Phase 1 / 2 gates — kept because they are the cheapest way to prove
+ * Smoke pipelines — kept because they are the cheapest way to prove
  * connectivity and the sandbox path independently of the agent.
  * ------------------------------------------------------------------ */
 
@@ -134,7 +134,7 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
   let decision: { approved: boolean; reviewer?: string } | undefined;
 
   /**
-   * Stage transitions are recorded twice, on purpose (§7.4).
+   * Stage transitions are recorded twice, on purpose.
    *
    * `status` answers a Query — live, cheap, but only while the workflow is
    * running and only if you know which workflow to ask. The search attributes
@@ -164,6 +164,9 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
   return withWorkspace({ repoUrl: input.repoUrl, branch }, async (ws) => {
     let failureTail: string | undefined;
     let priorSession: string | undefined;
+    // The branch state the reviewer is shown. Carried across the gate so
+    // publish can refuse if recovery rebuilt the branch after approval.
+    let approvedCommitShas: string[] | undefined;
     const reports: ImplementReport[] = [];
     let attempt = 0;
 
@@ -193,6 +196,7 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
       });
 
       priorSession = run.sessionId;
+      approvedCommitShas = run.commitShas;
       const report = run.output as ImplementReport | undefined;
       if (report) reports.push(report);
       status.report = report;
@@ -249,6 +253,7 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
     const publish = await ws.publish({
       title: `Fix #${input.issueNumber}: ${input.issueTitle}`,
       body: prBody(input, reports, attempt),
+      expectCommitShas: approvedCommitShas,
     });
 
     enterStage('done');

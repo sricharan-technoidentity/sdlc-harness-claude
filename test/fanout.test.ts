@@ -49,7 +49,7 @@ function mockActivities(options: FleetMockOptions): Activities {
     async ping(label: string) {
       return label;
     },
-    // §6.1: A2 carries the repo identity and decides placement; A3 is where a
+    // A2 carries the repo identity and decides placement; A3 is where a
     // workspace id first exists, so the repo mapping is completed there.
     async prepareRepo(input: { repoUrl: string }) {
       return { repoPath: input.repoUrl, taskQueue: TASK_QUEUE, defaultBranch: 'main' };

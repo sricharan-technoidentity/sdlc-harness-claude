@@ -33,7 +33,7 @@ let env: TestWorkflowEnvironment;
 beforeAll(async () => {
   env = await TestWorkflowEnvironment.createTimeSkipping();
 
-  // issueToPr upserts search attributes at every stage transition (§7.4).
+  // issueToPr upserts search attributes at every stage transition.
   // Upserting a key the namespace does not know is not a soft failure — it
   // fails the workflow task, which retries forever and hangs the test rather
   // than failing it. The dev server gets these from `npm run temporal:setup`;
@@ -62,6 +62,8 @@ interface MockOptions {
   testExitCodes?: number[];
   /** Fail this many provision attempts with SandboxLostError first. */
   loseSandboxOnce?: boolean;
+  /** Branch state at publish time, when it differs from what was approved. */
+  publishCommitShas?: string[];
   onPublish?: () => void;
 }
 
@@ -74,7 +76,7 @@ function mockActivities(options: MockOptions = {}): Activities {
     async ping(label: string) {
       return `${label} (mock)`;
     },
-    // Provisioning is four activities now (§6.1). A2 is the one that decides
+    // Provisioning is four activities now. A2 is the one that decides
     // placement, so it is still the mock that must return the queue the test
     // Worker polls — otherwise the pinned calls go nowhere and the test hangs.
     async prepareRepo(input: { repoUrl: string }) {
@@ -100,7 +102,7 @@ function mockActivities(options: MockOptions = {}): Activities {
         containerUser: '1000:1000',
       };
     },
-    // Teardown is three activities (§6.4), split for observability only.
+    // Teardown is three activities, split for observability only.
     async stopContainer() {
       return { stopped: true };
     },
@@ -120,7 +122,7 @@ function mockActivities(options: MockOptions = {}): Activities {
       const exitCode = exitCodes[execs++] ?? exitCodes.at(-1) ?? 0;
       return { exitCode, tail: exitCode === 0 ? 'ok' : 'AssertionError: expected 5', logPath: '/tmp/x.log' };
     },
-    // B1 + B4 (§6.2). runIteration composes them workflow-side.
+    // B1 + B4. runIteration composes them workflow-side.
     async renderPrompt(input: { iteration: number }) {
       return {
         promptPath: `/home/agent/workspace/.sdlc/prompt-${input.iteration}.md`,
@@ -163,7 +165,7 @@ function mockActivities(options: MockOptions = {}): Activities {
     // C1-C4. No remote, so this is the local-mode path — the same shape the old
     // publishBranch mock returned.
     async detectPublishBase() {
-      return { baseRef: 'main', commitShas: ['abc1234'] };
+      return { baseRef: 'main', commitShas: options.publishCommitShas ?? ['abc1234'] };
     },
     async checkRemote() {
       options.onPublish?.();
@@ -285,7 +287,8 @@ describe('issueToPr', () => {
   }, 60_000);
 
   it('re-provisions on a new worker when the holding worker dies', async () => {
-    // The recovery path proven live in phase 2, pinned down as a fast test.
+    // The recovery path proven live against real infrastructure, pinned down
+    // here as a fast test.
     const activities = mockActivities({ loseSandboxOnce: true, testExitCodes: [0] });
 
     const result = await withWorker(activities, async () => {
@@ -299,6 +302,33 @@ describe('issueToPr', () => {
     });
 
     expect(result.branch).toContain('agent/issue-1');
+  }, 60_000);
+
+  it('refuses to publish commits the reviewer never approved', async () => {
+    // Recovery re-invokes the workspace callback, and the gate
+    // lives inside it — so a worker lost after approval re-runs the agent and
+    // reaches publish with a branch the reviewer never saw. Here the branch
+    // holds different commits at publish time than collectCommits reported.
+    let published = false;
+    const activities = mockActivities({
+      testExitCodes: [0],
+      publishCommitShas: ['deadbee'],
+      onPublish: () => (published = true),
+    });
+
+    const error = await withWorker(activities, async () => {
+      const handle = await env.client.workflow.start('issueToPr', {
+        args: [baseInput],
+        taskQueue: TASK_QUEUE,
+        workflowId: `mismatch-${Date.now()}`,
+      });
+      await handle.signal(approveSignal, { approved: true });
+      return handle.result().catch((e) => e);
+    });
+
+    expect(error).toBeInstanceOf(WorkflowFailedError);
+    expect(String(error.cause?.message)).toMatch(/no longer holds the commits that were approved/i);
+    expect(published).toBe(false);
   }, 60_000);
 
   it('exposes live progress via the status query', async () => {

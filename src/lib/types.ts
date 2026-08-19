@@ -59,7 +59,7 @@ export interface PublishResult {
 }
 
 /* ------------------------------------------------------------------ *
- * Granular provisioning + teardown (migration doc §6.1 / §6.4).
+ * Granular provisioning + teardown.
  *
  * One activity per step, so a failed run's event history reads like a
  * checklist with exactly one unchecked box. Every result below is
@@ -140,8 +140,7 @@ export interface RemoveWorktreeResult {
 }
 
 /* ------------------------------------------------------------------ *
- * Per-iteration chain (migration doc §6.2). B1 and B4 land in phase 2;
- * B2/B3/B5/B6/B7 follow in phase 3.
+ * Per-iteration chain: B1 -> B2 -> (B3)? -> B4 -> B5 -> B6? -> B7.
  * ------------------------------------------------------------------ */
 
 /** B1 — prompt construction, previously invisible inside Sandcastle. */
@@ -247,7 +246,7 @@ export interface CollectCommitsResult {
 }
 
 /* ------------------------------------------------------------------ *
- * Publish chain (migration doc §6.3). Four events instead of one, so
+ * Publish chain. Four events instead of one, so
  * "what did the agent do" is separable from "did the push work".
  * ------------------------------------------------------------------ */
 

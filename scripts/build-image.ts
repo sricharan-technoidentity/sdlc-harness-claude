@@ -9,7 +9,7 @@ import { platform } from 'node:os';
 // by the host user. On Windows we default to 1000:1000 — but note that a
 // Windows-path worktree cannot be used for real work anyway (drvfs refuses the
 // chmod git needs), so that default exists to let the image build succeed, not
-// to make it usable. See docs/phase0-findings.md.
+// to make it usable.
 const uid = platform() === 'win32' ? 1000 : process.getuid?.() ?? 1000;
 const gid = platform() === 'win32' ? 1000 : process.getgid?.() ?? 1000;
 

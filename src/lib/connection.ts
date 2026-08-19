@@ -159,10 +159,10 @@ function req(env: NodeJS.ProcessEnv, key: string): string {
 }
 
 /**
- * `npm run check:connection` — phase 1 gate (a).
+ * `npm run check:connection`.
  *
- * Proves both connection paths reach Cloud before any sandbox code exists, so
- * a later failure is unambiguously not a connection problem.
+ * Proves both connection paths reach the server before any sandbox code runs,
+ * so a later failure is unambiguously not a connection problem.
  */
 if (process.argv[1]?.endsWith('connection.ts')) {
   const config = loadTemporalConfig();
@@ -170,31 +170,44 @@ if (process.argv[1]?.endsWith('connection.ts')) {
   console.log(`namespace : ${config.namespace}`);
   console.log(`address   : ${config.address}`);
 
-  const client = await connectClient(config);
-  const described = await client.workflowService.describeNamespace({ namespace: config.namespace });
-  const retentionDays = Number(described.config?.workflowExecutionRetentionTtl?.seconds ?? 0) / 86_400;
-  console.log(`\n[ok] Client connected.`);
-  console.log(`     state     : ${described.namespaceInfo?.state}`);
-  console.log(`     retention : ${retentionDays} days`);
+  try {
+    const client = await connectClient(config);
+    const described = await client.workflowService.describeNamespace({ namespace: config.namespace });
+    const retentionDays = Number(described.config?.workflowExecutionRetentionTtl?.seconds ?? 0) / 86_400;
+    console.log(`\n[ok] Client connected.`);
+    console.log(`     state     : ${described.namespaceInfo?.state}`);
+    console.log(`     retention : ${retentionDays} days`);
 
-  // Phase 1 note: the demo's approval gate can park for 7 days, and the audit
-  // argument needs history to outlive the runs.
-  if (retentionDays < 8) {
-    console.warn(
-      `\n[warn] Retention is ${retentionDays} days but the approval gate can park for 7. ` +
-        (config.profile === 'local'
-          ? `Recreate the namespace with --retention 720h, or shorten the gate.`
-          : `Raise retention in the Cloud UI before phase 4, or shorten the gate.`),
+    // The approval gate can park for 7 days, and the audit argument needs history
+    // to outlive the runs.
+    if (retentionDays < 8) {
+      console.warn(
+        `\n[warn] Retention is ${retentionDays} days but the approval gate can park for 7. ` +
+          (config.profile === 'local'
+            ? `Recreate the namespace with --retention 720h, or shorten the gate.`
+            : `Raise retention in the Cloud UI, or shorten the gate.`),
+      );
+    }
+    await client.connection.close();
+
+    const workerConnection = await connectWorker(config);
+    console.log(
+      `\n[ok] NativeConnection (worker path) connected` +
+        (config.profile === 'local' ? `.` : ` — metadata header accepted.`),
     );
+    await workerConnection.close();
+
+    console.log(`\nBoth paths verified.`);
+  } catch (error) {
+    // Diagnosing connectivity IS this command's job, so a raw gRPC stack trace
+    // is the least useful thing it could print. Name the target and the fix.
+    console.error(
+      `\n[fail] Could not reach ${config.address} as namespace "${config.namespace}".\n` +
+        `       ${error instanceof Error ? error.message : String(error)}\n` +
+        (config.profile === 'local'
+          ? `       Start the dev server first: npm run temporal:dev, then npm run temporal:setup.`
+          : `       Check TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE and TEMPORAL_API_KEY.`),
+    );
+    process.exit(1);
   }
-  await client.connection.close();
-
-  const workerConnection = await connectWorker(config);
-  console.log(
-    `\n[ok] NativeConnection (worker path) connected` +
-      (config.profile === 'local' ? `.` : ` — metadata header accepted.`),
-  );
-  await workerConnection.close();
-
-  console.log(`\nBoth paths verified.`);
 }

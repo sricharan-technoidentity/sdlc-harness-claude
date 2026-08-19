@@ -10,7 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { MockActivityEnvironment } from '@temporalio/testing';
 import { Context } from '@temporalio/activity';
 import { ApplicationFailure } from '@temporalio/common';
-import { assertPayloadSize, tail } from '#lib/activities';
+import { assertPayloadSize, substitute, tail } from '#lib/activities';
 import { errorTag, toApplicationFailure } from '#lib/errors';
 import { MAX_ACTIVITY_RESULT_BYTES } from '#lib/types';
 import type { AgentCheckpoint } from '#lib/types';
@@ -50,7 +50,7 @@ describe('assertPayloadSize (invariant 3)', () => {
 });
 
 describe('error classification', () => {
-  it('reads Effect _tag, since sandcastle errors are TaggedErrors', () => {
+  it('prefers an explicit _tag when an error carries one', () => {
     expect(errorTag({ _tag: 'AgentIdleTimeoutError' })).toBe('AgentIdleTimeoutError');
   });
 
@@ -85,10 +85,65 @@ describe('error classification', () => {
 
   it('truncates oversized detail strings before they reach event history', () => {
     const error = catchFailure(() =>
-      toApplicationFailure({ _tag: 'DockerError' }, { branch: 'b'.repeat(5_000) }),
+      toApplicationFailure({ name: 'CwdError' }, { branch: 'b'.repeat(5_000) }),
     );
     const branch = (error.details?.[0] as Record<string, string>).branch ?? '';
     expect(branch.length).toBeLessThan(1_100);
+  });
+
+  // Details are serialized whole, so a token one level down is exactly as
+  // exposed as one at the top. A sanitiser that only walks the top level
+  // looks correct in every shallow test and leaks on the first nested one.
+  it('sanitises NESTED details, not just top-level strings', () => {
+    const error = catchFailure(() =>
+      toApplicationFailure(
+        { name: 'CwdError' },
+        { context: { remote: 'https://user:ghp_secret@github.com/o/r.git' } },
+      ),
+    );
+    const details = error.details?.[0] as { context: { remote: string } };
+    expect(details.context.remote).not.toContain('ghp_secret');
+    expect(details.context.remote).toContain('***');
+  });
+
+  it('truncates nested oversized strings too', () => {
+    const error = catchFailure(() =>
+      toApplicationFailure({ name: 'CwdError' }, { context: { note: 'n'.repeat(5_000) } }),
+    );
+    const details = error.details?.[0] as { context: { note: string } };
+    expect(details.context.note.length).toBeLessThan(1_100);
+  });
+
+  it('keeps the credentialed URL out of the message, not just the details', () => {
+    const error = catchFailure(() =>
+      toApplicationFailure(
+        Object.assign(new Error('clone failed: https://x:ghp_secretsecret1234@github.com/o/r'), {
+          name: 'RepoError',
+        }),
+        {},
+      ),
+    );
+    expect(error.message).not.toContain('ghp_secretsecret1234');
+  });
+});
+
+describe('substitute (prompt templating)', () => {
+  it('replaces every occurrence of a placeholder', () => {
+    expect(substitute('{{A}} and {{A}} and {{B}}', { A: 'x', B: 'y' })).toBe('x and x and y');
+  });
+
+  it('coerces non-string arguments', () => {
+    expect(substitute('#{{N}}', { N: 42 })).toBe('#42');
+  });
+
+  // Leaving it standing makes a missing argument visible in the rendered
+  // prompt; blanking it produces a confidently wrong instruction instead.
+  it('leaves an unknown placeholder in place rather than blanking it', () => {
+    expect(substitute('{{KNOWN}}/{{MISSING}}', { KNOWN: 'v' })).toBe('v/{{MISSING}}');
+  });
+
+  it('does not evaluate anything but the placeholder itself', () => {
+    expect(substitute('{{A}}', { A: '$(whoami)' })).toBe('$(whoami)');
   });
 });
 

@@ -21,7 +21,7 @@ ARG AGENT_GID=1000
 #
 # Building the image ON the worker is a POC shortcut. The production fix is to
 # build once in CI, push to ECR, and have workers `docker pull` over 443 -- then
-# no worker ever needs apt or port 80. See docs/aws-verification.md F1.
+# no worker ever needs apt or port 80.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       git curl ca-certificates jq ripgrep less procps openssh-client unzip \
     && rm -rf /var/lib/apt/lists/*
@@ -35,7 +35,7 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
     && apt-get update && apt-get install -y --no-install-recommends gh \
     && rm -rf /var/lib/apt/lists/*
 
-# Kiro CLI replaces the Claude Code CLI (migration doc §4).
+# Kiro CLI replaces the Claude Code CLI.
 #
 # Installed AFTER the USER switch below, not here: the vendor installer places
 # the binaries under the invoking user's ~/.local/bin, so running it as root
@@ -88,7 +88,7 @@ RUN git config --global --add safe.directory '*' \
 RUN git config --global credential.'https://github.com'.helper \
       '!f() { test "$1" = get && echo "username=x-access-token" && echo "password=$GH_TOKEN"; }; f'
 
-# Kiro CLI, headless (migration doc §4.1). Installed as the agent user so the
+# Kiro CLI, headless. Installed as the agent user so the
 # binaries land in a ~/.local/bin that user can actually execute.
 #
 # NOT PINNED, and that is a known weakness rather than an oversight: the vendor
@@ -98,7 +98,7 @@ RUN git config --global credential.'https://github.com'.helper \
 # what you actually have.
 #
 # The installer is Linux/macOS only — it rejects anything else outright, which is
-# why the worker runs inside WSL2 rather than on Windows (docs/phase0-findings.md).
+# why the worker runs inside WSL2 rather than on Windows.
 RUN curl -fsSL https://cli.kiro.dev/install -o /tmp/kiro-install.sh \
     && bash /tmp/kiro-install.sh --force \
     && rm -f /tmp/kiro-install.sh \

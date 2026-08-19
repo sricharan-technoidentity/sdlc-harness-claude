@@ -51,6 +51,12 @@ async function git(repoPath: string, args: string[], errorName = 'WorktreeError'
  * none — so fall back to whichever default branch actually exists. Guessing
  * wrong here does not fail loudly, it silently branches from the wrong point,
  * which is why the candidates are ordered rather than assumed.
+ *
+ * The final fallback resolves to a SHA, deliberately. The branch name `HEAD`
+ * would resolve in the WORKTREE at collect time — to the agent branch's own
+ * tip — and `git log HEAD..HEAD` reports zero commits for a run that did real
+ * work. A sha names the same commit in every checkout, which is what "the
+ * point we branched from" means.
  */
 export async function detectBaseRef(repoPath: string): Promise<string> {
   for (const ref of ['origin/HEAD', 'origin/main', 'origin/master', 'main', 'master']) {
@@ -59,7 +65,44 @@ export async function detectBaseRef(repoPath: string): Promise<string> {
     });
     if (exitCode === 0) return ref;
   }
-  return 'HEAD';
+
+  // No recognisable default branch (e.g. the repo's default is `trunk`).
+  const head = await execStream('git', ['-C', repoPath, 'rev-parse', 'HEAD'], {
+    idleTimeoutMs: 60_000,
+  });
+  const sha = head.tail.trim().split('\n').pop()?.trim() ?? '';
+  if (head.exitCode !== 0 || !/^[0-9a-f]{40}$/.test(sha)) {
+    throw new WorktreeError(
+      `${repoPath} has no resolvable HEAD — an empty repository has nothing to branch from.`,
+    );
+  }
+  return sha;
+}
+
+/**
+ * Reject ref names git would misread.
+ *
+ * Branch and baseRef arrive as workflow INPUTS and land in git argv. A name
+ * starting with `-` is parsed as an option (option injection; no shell needed),
+ * and the rest are shapes git itself rejects — rejecting them here turns a
+ * confusing late failure into a non-retryable input error at the boundary.
+ */
+export function assertRefName(ref: string, kind = 'branch'): void {
+  const safe =
+    /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(ref) &&
+    !ref.includes('..') &&
+    !ref.includes('@{') &&
+    !ref.endsWith('/') &&
+    !ref.endsWith('.lock');
+  if (!safe) {
+    throw Object.assign(
+      new Error(
+        `${kind} name "${ref.slice(0, 80)}" is not a safe git ref name. ` +
+          `Names must start with an alphanumeric and contain no "..", "@{", trailing "/", or ".lock".`,
+      ),
+      { name: 'ValidationError' },
+    );
+  }
 }
 
 /**
@@ -71,6 +114,9 @@ export async function detectBaseRef(repoPath: string): Promise<string> {
  * discard exactly the work recovery exists to preserve.
  */
 export async function createWorktree(options: CreateWorktreeOptions): Promise<WorktreeInfo> {
+  assertRefName(options.branch, 'branch');
+  if (options.baseRef !== undefined) assertRefName(options.baseRef, 'baseRef');
+
   const baseRef = options.baseRef ?? (await detectBaseRef(options.repoPath));
   const worktreePath = path.join(options.worktreeRoot, options.workspaceId);
 
@@ -83,8 +129,8 @@ export async function createWorktree(options: CreateWorktreeOptions): Promise<Wo
   //
   //   fatal: 'agent/issue-4' is already used by worktree at '/…/<old-id>'
   //
-  // which turned a recoverable worker loss into a failed workflow. Measured in
-  // the phase 4 gate (docs/phase0-findings.md P4-a).
+  // which turned a recoverable worker loss into a failed workflow. Measured
+  // against a real podman rather than reasoned about.
   //
   // Adopting is preferred over pruning-and-recreating because the orphan may
   // hold uncommitted work — the same work D2's preserve rule exists to protect.

@@ -9,16 +9,15 @@
  *   npm run drill:agent -- /path/to/repo
  *
  * Requires: podman, sdlc-agent:latest built, WORKTREE_ROOT on a Linux-native
- * filesystem (see docs/phase0-findings.md).
+ * filesystem.
  *
- * NOTE ON IMPORTS: this file imports nothing from @ai-hero/sandcastle, and that
- * is the phase 2 gate rather than an accident. The drill exercises A2-A5, B1, B4
- * and D1-D3 — the whole run path — so if any of it still reached for Sandcastle,
- * this file could not compile without it.
+ * NOTE ON IMPORTS: this file imports only first-party runtime code, and that is
+ * deliberate rather than accidental. The drill exercises A2-A5, B1, B4 and
+ * D1-D3 — the whole run path — so a third-party sandbox dependency anywhere in
+ * it would show up here as a compile failure.
  *
- * AGENT_BIN_MOUNT lets the drill supply an agent binary the image does not ship
- * (scripts/dummy-kiro.mjs while real Kiro credentials are unavailable). Point it
- * at an executable and it is mounted as /usr/local/bin/kiro-cli.
+ * The agent is the real Kiro CLI shipped in the image; it needs a real
+ * KIRO_API_KEY in the environment (see .env.example).
  */
 import { MockActivityEnvironment } from '@temporalio/testing';
 import path from 'node:path';
@@ -32,8 +31,6 @@ if (!repoUrl) {
   process.exit(1);
 }
 
-const agentBinMount = process.env.AGENT_BIN_MOUNT?.trim();
-
 const activities = createActivities({
   agentRunner: kiro({
     effort: process.env.AGENT_EFFORT,
@@ -46,9 +43,6 @@ const activities = createActivities({
     KIRO_API_KEY: process.env.KIRO_API_KEY,
     GH_TOKEN: process.env.GH_TOKEN,
   },
-  containerMounts: agentBinMount
-    ? [{ source: agentBinMount, target: '/usr/local/bin/kiro-cli', readOnly: true }]
-    : undefined,
   containerUser:
     process.getuid && process.getgid ? { uid: process.getuid(), gid: process.getgid() } : undefined,
 });
@@ -73,7 +67,7 @@ async function runActivity<T>(fn: () => Promise<T>): Promise<T> {
 
 console.log(`repo   : ${repoUrl}`);
 console.log(`branch : ${branch}`);
-console.log(`agent  : ${agentBinMount ? `mounted from ${agentBinMount}` : 'from the image'}\n`);
+console.log(`agent  : from the image\n`);
 
 let workspaceId: string | undefined;
 try {

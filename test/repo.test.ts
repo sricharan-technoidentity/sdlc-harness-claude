@@ -69,7 +69,8 @@ describe('repoUrl credential guard', () => {
  * `ensureRepo` clones on first use and fetches thereafter. Those are different
  * code paths with different credential handling, and only the clone path was
  * covered — so a bug that appears exclusively on the SECOND run against a repo
- * shipped undetected. See docs/aws-verification.md F2.
+ * shipped undetected.
+ * (originally aws-verification F2).
  *
  * A `file://` remote exercises the same branch without needing a network or a
  * private repo: `authenticated()` only rewrites https://github.com/ URLs, so
@@ -123,7 +124,7 @@ describe('repoDirName', () => {
   });
 });
 
-describe('scheme allow-list (finding 27)', () => {
+describe('scheme allow-list', () => {
   const repoRoot = '/tmp/does-not-matter';
 
   it('rejects ext::, which runs an arbitrary command', async () => {
@@ -151,7 +152,7 @@ describe('scheme allow-list (finding 27)', () => {
   });
 });
 
-describe('credential handling (findings 20/21)', () => {
+describe('credential handling', () => {
   it('never puts the token in the repo URL', async () => {
     // The leak this replaces: a credentialed URL reached git's argv, .git/config,
     // and git's own error messages — which are copied into event history.

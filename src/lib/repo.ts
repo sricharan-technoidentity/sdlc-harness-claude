@@ -11,7 +11,7 @@
  */
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { access, mkdir } from 'node:fs/promises';
+import { access, mkdir, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 
@@ -55,32 +55,40 @@ export async function ensureRepo(options: EnsureRepoOptions): Promise<string> {
   const target = path.join(repoRoot, repoDirName(repoUrl));
 
   if (await exists(path.join(target, '.git'))) {
-    onProgress?.('fetching');
-    // Refresh so a new branch is cut from current upstream, but never touch
-    // the working tree: sandcastle's worktrees hang off this checkout.
-    //
-    // Credentials must be supplied here exactly as they are for the clone.
-    // `origin` deliberately holds the CLEAN url (see below), so a bare
-    // `git fetch` has nothing to authenticate with: against a private repo it
-    // fails with "could not read Username for 'https://github.com'". A
-    // developer machine hides this behind a credential helper in the user's
-    // keychain; a worker has none, so only the SECOND run against a given repo
-    // on a given worker fails -- the first one takes the clone path.
-    //
-    // The refspec is not optional. `git fetch <url>` writes FETCH_HEAD only,
-    // and it is refs/remotes/origin/* that a new branch gets cut from.
-    await exec(
-      'git',
-      [
-        ...credentialHelper(repoUrl),
-        '-C', target,
-        'fetch', '--prune', '--quiet',
-        '--', repoUrl,
-        '+refs/heads/*:refs/remotes/origin/*',
-      ],
-      { env: gitEnv() },
-    );
-    return target;
+    // A clone killed mid-write (SIGKILL on heartbeat timeout) can leave a
+    // directory that has `.git` but no usable repository. Accepting it as a
+    // cache hit diverts every later run to the fetch path against a broken
+    // repo — verify, and re-clone over a partial.
+    if (!(await isUsableClone(target))) {
+      await rm(target, { recursive: true, force: true });
+    } else {
+      onProgress?.('fetching');
+      // Refresh so a new branch is cut from current upstream, but never touch
+      // the working tree: worktrees hang off this checkout.
+      //
+      // Credentials must be supplied here exactly as they are for the clone.
+      // `origin` deliberately holds the CLEAN url (see below), so a bare
+      // `git fetch` has nothing to authenticate with: against a private repo it
+      // fails with "could not read Username for 'https://github.com'". A
+      // developer machine hides this behind a credential helper in the user's
+      // keychain; a worker has none, so only the SECOND run against a given repo
+      // on a given worker fails -- the first one takes the clone path.
+      //
+      // The refspec is not optional. `git fetch <url>` writes FETCH_HEAD only,
+      // and it is refs/remotes/origin/* that a new branch gets cut from.
+      await exec(
+        'git',
+        [
+          ...credentialHelper(repoUrl),
+          '-C', target,
+          'fetch', '--prune', '--quiet',
+          '--', repoUrl,
+          '+refs/heads/*:refs/remotes/origin/*',
+        ],
+        { env: gitEnv() },
+      );
+      return target;
+    }
   }
 
   onProgress?.('cloning');
@@ -97,7 +105,7 @@ export async function ensureRepo(options: EnsureRepoOptions): Promise<string> {
 
 /**
  * Authenticate through a credential helper, not by splicing the token into the
- * URL (findings 20/21).
+ * URL.
  *
  * The URL is the problem. `git clone https://x-access-token:<pat>@github.com/…`
  * puts the token into argv, into `.git/config`, and — the part that actually
@@ -153,7 +161,7 @@ function assertNoEmbeddedCredentials(repoUrl: string): void {
 }
 
 /**
- * Only the schemes this project actually uses (finding 27).
+ * Only the schemes this project actually uses.
  *
  * git speaks more transports than anyone intends to expose. `ext::` runs an
  * arbitrary command; `file://` and local paths reach the worker's own disk. The
@@ -178,9 +186,9 @@ function assertAllowedScheme(repoUrl: string): void {
   throw Object.assign(
     new Error(
       `repoUrl scheme is not allowed: "${repoUrl.slice(0, 60)}". ` +
-        `Permitted are https:// and local filesystem paths. git supports transports ` +
-        `(ext::, file://, ssh://) that can execute commands or reach the worker's disk, ` +
-        `and repoUrl is a workflow input.`,
+        `Permitted are https://, file://, and local filesystem paths. What this excludes: ` +
+        `ext:: (runs an arbitrary command), ssh:// and git:// (reach other hosts), and plain ` +
+        `http:// (credentials in clear text). repoUrl is a workflow input.`,
     ),
     { name: 'CwdError' }, // non-retryable: a bad input will not become good
   );
@@ -189,6 +197,20 @@ function assertAllowedScheme(repoUrl: string): void {
 async function assertGitRepo(dir: string): Promise<void> {
   if (!(await exists(path.join(dir, '.git')))) {
     throw Object.assign(new Error(`${dir} is not a git repository`), { name: 'CwdError' });
+  }
+}
+
+/**
+ * `.git` existing is not proof a clone completed — the directory is created
+ * early and a killed clone leaves it half-written. Resolving HEAD is the
+ * cheapest question only a whole repository can answer.
+ */
+async function isUsableClone(dir: string): Promise<boolean> {
+  try {
+    await exec('git', ['-C', dir, 'rev-parse', '--verify', '--quiet', 'HEAD'], { env: gitEnv() });
+    return true;
+  } catch {
+    return false;
   }
 }
 

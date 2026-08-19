@@ -1,6 +1,5 @@
 /**
- * Phase 1 gate (b): does a workflow importing `#lib/*` bundle cleanly through
- * Temporal's webpack?
+ * Does a workflow importing `#lib/*` bundle cleanly through Temporal's webpack?
  *
  * Three separate resolvers have to agree on `#lib/*`: tsc (typecheck), tsx
  * (runtime), and webpack (this). Webpack is the one that surprises people,

@@ -19,6 +19,7 @@ import type {
 
 /** Matches the `type` on the ApplicationFailure raised in lib/errors.ts. */
 const SANDBOX_LOST = 'SandboxLostError';
+const APPROVAL_MISMATCH = 'ApprovalMismatchError';
 
 /**
  * Activities pinned to one worker's queue — everything touching a live worktree.
@@ -51,7 +52,7 @@ export function pinnedActivities(taskQueue: string) {
  * of failing in one. Timeouts bound blast radius, so they belong as tight as
  * each step allows.
  *
- * Four hours is provisional (§15 decision 8). Tightening it needs evidence from
+ * Four hours is provisional. Tightening it needs evidence from
  * real runs about how long they actually take, and none has been captured yet.
  * The heartbeat timeout is unchanged and is what actually detects a hang.
  */
@@ -92,7 +93,15 @@ export interface PinnedWorkspace {
   /** One pass of the loop: B1 -> B2 -> (B3)? -> B4 -> B5 -> B6? -> B7. */
   runIteration(input: RunIterationInput): Promise<IterationResult>;
   exec(command: string): Promise<ExecResult>;
-  publish(input: { title: string; body?: string }): Promise<PublishResult>;
+  /**
+   * `expectCommitShas` is the branch state a reviewer approved. Supply it from
+   * any pipeline with an approval gate; publish refuses if the branch has moved.
+   */
+  publish(input: {
+    title: string;
+    body?: string;
+    expectCommitShas?: string[];
+  }): Promise<PublishResult>;
 }
 
 export interface WorkspaceOptions extends ProvisionWorkspaceInput {
@@ -145,7 +154,7 @@ export async function withWorkspace<T>(
 }
 
 /**
- * The granular provisioning chain (§6.1): A2 on the shared queue, then A3-A5
+ * The granular provisioning chain: A2 on the shared queue, then A3-A5
  * pinned to whichever worker served A2.
  *
  * Four events in event history instead of one. The point is diagnostic: a run
@@ -201,9 +210,10 @@ async function runBody<T>(
      * decomposition: each step is separately visible, timed and retried, and a
      * failure names the step instead of the pass.
      *
-     * B2/B3 (session resolve/restore), B5 (session capture), B6 (report
-     * extraction) and B7 (commit collection) arrive in phase 3; until then
-     * `output` and `commitShas` stay undefined and pipelines read what exists.
+     * B2/B3 resolve and restore the session, B5 captures it again, B6 extracts
+     * the tagged report and B7 collects the commits. `output` and `commitShas`
+     * stay undefined when a step has nothing to report, and pipelines read what
+     * exists rather than assuming.
      */
     async runIteration(input: RunIterationInput) {
       const prompt = await pinned.renderPrompt({
@@ -305,6 +315,33 @@ async function runBody<T>(
      */
     async publish(input) {
       const base = await pinned.detectPublishBase(handle.workspaceId);
+
+      // Recovery re-invokes this whole callback, and a pipeline's approval gate
+      // lives inside it. A worker lost after approval therefore re-runs the
+      // agent — producing DIFFERENT commits — then passes straight through the
+      // decision it already recorded and publishes work no reviewer ever saw.
+      //
+      // An approval is only ever valid for the commits it was shown, so the
+      // branch must still hold exactly those. Terminal on purpose: the run has
+      // real work on a branch and a human to ask, and silently publishing the
+      // wrong thing is the failure worth preventing.
+      if (input.expectCommitShas && !sameCommits(input.expectCommitShas, base.commitShas)) {
+        throw ApplicationFailure.create({
+          type: APPROVAL_MISMATCH,
+          message:
+            `The branch no longer holds the commits that were approved ` +
+            `(approved ${input.expectCommitShas.length}, found ${base.commitShas.length}).`,
+          nonRetryable: true,
+          details: [
+            {
+              branch: handle.branch,
+              approved: input.expectCommitShas.length,
+              found: base.commitShas.length,
+            },
+          ],
+        });
+      }
+
       const remote = await pinned.checkRemote(handle.workspaceId);
 
       if (!remote.hasRemote) {
@@ -382,6 +419,11 @@ async function runBody<T>(
  * Failures arrive wrapped in `ActivityFailure`, so walk the cause chain rather
  * than inspecting only the top-level error.
  */
+/** Order is part of the identity: the approval covers a branch state, not a set. */
+function sameCommits(approved: string[], found: string[]): boolean {
+  return approved.length === found.length && approved.every((sha, i) => sha === found[i]);
+}
+
 function isSandboxLost(error: unknown): boolean {
   let current: unknown = error;
   for (let depth = 0; current && depth < 10; depth++) {

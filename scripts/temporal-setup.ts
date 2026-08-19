@@ -1,7 +1,7 @@
 #!/usr/bin/env tsx
 import { spawnSync } from 'node:child_process';
 
-// One-time bootstrap for the local dev server (migration doc §2.2-2.3).
+// One-time bootstrap for the local dev server.
 // Idempotent by design: this is run again after every `.temporal/temporal.db`
 // wipe, and re-running it must not be a decision the operator has to think
 // about. Both underlying commands fail loudly when the object already exists,

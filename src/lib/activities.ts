@@ -83,28 +83,33 @@ export interface ActivityDeps {
 }
 
 /**
- * §13 rule 1: one structured start line and one end line per activity.
+ * One structured start line and one end line per activity.
  *
  * References only — ids, paths, counts, shas. The worker log is not exempt from
  * invariant 3 by courtesy; it is merely not in event history.
+ *
+ * Every line carries the workflow id: correlating a log line to a run should
+ * not require fetching event history.
  */
 async function traced<T>(
   name: string,
   fields: Record<string, unknown>,
   fn: () => Promise<T>,
 ): Promise<T> {
+  const { workflowExecution, attempt } = Context.current().info;
   const started = Date.now();
-  const rendered = Object.entries(fields)
-    .filter(([, value]) => value !== undefined)
-    .map(([key, value]) => `${key}=${value}`)
-    .join(' ');
-  console.log(`[${name}] ${rendered}`);
+  const render = (extra: Record<string, unknown>) =>
+    Object.entries({ workflow: workflowExecution?.workflowId, ...extra })
+      .filter(([, value]) => value !== undefined)
+      .map(([key, value]) => `${key}=${value}`)
+      .join(' ');
+  console.log(`[${name}] ${render({ attempt, ...fields })}`);
   try {
     const result = await fn();
-    console.log(`[${name}] ok durationMs=${Date.now() - started}`);
+    console.log(`[${name}] ok ${render({ durationMs: Date.now() - started })}`);
     return result;
   } catch (error) {
-    console.log(`[${name}] fail durationMs=${Date.now() - started}`);
+    console.log(`[${name}] fail ${render({ durationMs: Date.now() - started })}`);
     throw error;
   }
 }
@@ -118,22 +123,22 @@ function requireWorkspace(workspaceId: string) {
 
 export function createActivities(deps: ActivityDeps) {
   const worktreeRoot = deps.worktreeRoot ?? path.join(deps.repoRoot, '.worktrees');
-  const image = deps.image ?? process.env.AGENT_IMAGE ?? process.env.SANDCASTLE_IMAGE ?? 'sdlc-agent:latest';
+  const image = deps.image ?? process.env.AGENT_IMAGE ?? 'sdlc-agent:latest';
 
   /**
-   * Run a shell command in a workspace.
+   * Run a command in a workspace.
    *
-   * Shell form is used deliberately: these commands come from pipeline authors
-   * (`npm test`, `git push … 2>&1`) and rely on redirection. The runtime's own
-   * calls use argv form instead (findings 28/29).
+   * Two forms: a string runs through `sh -c` (pipeline authors rely on pipes
+   * and redirection — `npm test`, `git push … 2>&1`); an array runs as argv
+   * with no shell, which is the form to use whenever a value is interpolated —
+   * scanner- and tracker-supplied data is attacker-adjacent.
    */
   const workspaceExec = async (
     entry: { handle: SandboxHandle },
-    command: string,
+    command: string | string[],
     options: { logPath?: string; onLine?: (line: string) => void; signal?: AbortSignal } = {},
   ): Promise<{ exitCode: number; stdout: string }> => {
     const result = await provision.execInWorkspace(entry.handle, command, {
-      shell: true,
       logPath: options.logPath,
       onLine: options.onLine,
       signal: options.signal,
@@ -142,14 +147,20 @@ export function createActivities(deps: ActivityDeps) {
   };
 
   return {
-    /** Round-trip probe. Reports which worker served it — the thing affinity pins. */
+    /**
+     * Round-trip probe. Reports which worker served it — the thing affinity pins.
+     *
+     * The label is a workflow INPUT echoed straight back, so it crosses the
+     * payload boundary twice unbounded. Cap it: the probe's job is routing
+     * evidence, not cargo.
+     */
     async ping(label: string): Promise<string> {
       const { taskQueue, attempt } = Context.current().info;
-      return `${label} from ${uniqueTaskQueue()} (queue: ${taskQueue}, attempt ${attempt})`;
+      return `${label.slice(0, 200)} from ${uniqueTaskQueue()} (queue: ${taskQueue}, attempt ${attempt})`;
     },
 
     /* ------------------------------------------------------------------ *
-     * A2-A5 — the granular provisioning chain (§6.1).
+     * A2-A5 — the granular provisioning chain.
      *
      * Four events in history instead of one opaque provisionWorkspace, so a
      * failure names the step that failed: clone, worktree, container, verify.
@@ -164,23 +175,38 @@ export function createActivities(deps: ActivityDeps) {
     async prepareRepo(input: PrepareRepoInput): Promise<PrepareRepoResult> {
       const ctx = Context.current();
       return traced('prepareRepo', { repoUrl: input.repoUrl }, async () => {
+        // A clone heartbeats once at start and then not again until it
+        // finishes — longer than heartbeatTimeout on any sizable repo, and the
+        // activity would be killed mid-clone. The timer keeps liveness honest
+        // for the duration of the transfer.
+        const ticker = setInterval(() => {
+          try {
+            ctx.heartbeat({ stage: 'transferring' });
+          } catch {
+            // Cancellation reaches the clone through the abort path; a
+            // heartbeat that lands after it must not crash the worker.
+          }
+        }, 15_000);
+        ticker.unref?.();
+
         try {
           const repoPath = await ensureRepo({
             repoUrl: input.repoUrl,
             repoRoot: deps.repoRoot,
             onProgress: (stage) => ctx.heartbeat({ stage }),
           });
-          const defaultBranch = await worktree.detectBaseRef(repoPath);
 
           const payload: PrepareRepoResult = {
             repoPath,
             taskQueue: uniqueTaskQueue(),
-            defaultBranch,
+            defaultBranch: await worktree.detectBaseRef(repoPath),
           };
           assertPayloadSize(payload, 'prepareRepo');
           return payload;
         } catch (error) {
           toApplicationFailure(error, { repoUrl: input.repoUrl });
+        } finally {
+          clearInterval(ticker);
         }
       });
     },
@@ -243,6 +269,7 @@ export function createActivities(deps: ActivityDeps) {
           const result = await provision.startContainer(entry.handle, {
             image,
             ownerId: bootId(),
+            taskQueue: uniqueTaskQueue(),
             env: deps.containerEnv,
             user: deps.containerUser,
             network: deps.network,
@@ -271,9 +298,15 @@ export function createActivities(deps: ActivityDeps) {
       return traced('verifyWorkspace', { workspaceId: input.workspaceId }, async () => {
         try {
           const result = await provision.verifyWorkspace(entry.handle);
+          // Provenance: which agent build actually ran. Best effort — a runner
+          // that cannot answer must not fail the ready marker.
+          const agentVersion = await deps.agentRunner
+            .version(entry.handle.containerId!)
+            .catch(() => undefined);
           registry.setState(input.workspaceId, 'ready');
-          assertPayloadSize(result, 'verifyWorkspace');
-          return result;
+          const payload: VerifyWorkspaceResult = { ...result, agentVersion };
+          assertPayloadSize(payload, 'verifyWorkspace');
+          return payload;
         } catch (error) {
           toApplicationFailure(error, { workspaceId: input.workspaceId, branch: entry.handle.branch });
         }
@@ -281,7 +314,7 @@ export function createActivities(deps: ActivityDeps) {
     },
 
     /* ------------------------------------------------------------------ *
-     * B1 / B4 — the per-iteration chain (§6.2), phase 2.
+     * B1 / B4 — the per-iteration chain.
      * ------------------------------------------------------------------ */
 
     /**
@@ -292,7 +325,7 @@ export function createActivities(deps: ActivityDeps) {
      * inside Sandcastle and left no trace of what the agent was actually asked.
      * And it keeps the prompt out of argv: a single argument is capped at
      * 128 KB, and prompts carry issue bodies and prior failure output, so a
-     * large ticket would otherwise fail at exec time (risk register item 1).
+     * large ticket would otherwise fail at exec time.
      *
      * Returns the path and a byte count. Never the text (invariant 3).
      */
@@ -347,13 +380,13 @@ export function createActivities(deps: ActivityDeps) {
      *
      *  CANCELLATION — the abort signal reaches the in-container process, not
      *  just the host-side `podman exec` client, which would otherwise leave the
-     *  agent running (risk register item 5; handled in runtime/podman.ts).
+     *  agent running (handled in runtime/podman.ts).
      *
      *  LIVENESS — heartbeats fire per output line AND on a 15s timer. The timer
      *  is not redundant: whether Kiro streams or buffers until exit is still
-     *  unverified (§4.2 item 1), and if it buffers, a purely line-driven loop
+     *  unverified, and if it buffers, a purely line-driven loop
      *  heartbeats nothing and the activity dies at heartbeatTimeout looking
-     *  hung (risk register item 13).
+     *  hung.
      *
      *  RESUME-ON-RETRY — the checkpoint carries the session id, so a retry
      *  continues the conversation instead of restarting from the prompt. The id
@@ -387,10 +420,18 @@ export function createActivities(deps: ActivityDeps) {
           }
 
           // Timer-driven liveness. Runs alongside the per-line heartbeats so a
-          // buffered agent still reports in.
+          // buffered agent still reports in. The touch keeps the idle sweeper
+          // from reading a four-hour run as a one-hour-idle workspace.
           const ticker = setInterval(() => {
             checkpoint.updatedAt = Date.now();
-            ctx.heartbeat(checkpoint);
+            try {
+              ctx.heartbeat(checkpoint);
+            } catch {
+              // heartbeat() throws once cancellation is requested; the abort
+              // path owns that transition, so a late tick must not crash the
+              // worker as an unhandled error.
+            }
+            registry.touch(input.workspaceId);
           }, 15_000);
           ticker.unref?.();
 
@@ -611,7 +652,7 @@ export function createActivities(deps: ActivityDeps) {
     },
 
     /* ------------------------------------------------------------------ *
-     * C1-C4 — the publish chain (§6.3).
+     * C1-C4 — the publish chain.
      *
      * Split so that "what did the agent do" (C1) is a separate question from
      * "did the push work" (C3). A failed publish used to be one event that
@@ -705,16 +746,31 @@ export function createActivities(deps: ActivityDeps) {
           );
         }
 
-        return { pushed: true };
+        const payload: PushBranchResult = { pushed: true };
+        assertPayloadSize(payload, 'pushBranch');
+        return payload;
       });
     },
 
-    /** C4. Open the PR. Argv form (findings 28/29) — the title is untrusted input. */
+    /**
+     * C4. Open the PR. Argv form — the title is untrusted input.
+     *
+     * Idempotent by construction: a create whose response was lost (worker
+     * died after `gh` succeeded) is retried, and `gh pr create` on an existing
+     * branch PR errors — so the PR for the branch is looked up FIRST, and an
+     * "already exists" failure is resolved by looking it up again. A retried
+     * C4 therefore adopts the PR it already opened instead of failing the run
+     * or opening a duplicate.
+     */
     async openPullRequest(input: OpenPullRequestInput): Promise<OpenPullRequestResult> {
       const entry = requireWorkspace(input.workspaceId);
       const ctx = Context.current();
       return traced('openPullRequest', { workspaceId: input.workspaceId }, async () => {
         ctx.heartbeat({ stage: 'opening-pr' });
+
+        const existing = await findPullRequest(entry.handle, entry.handle.branch);
+        if (existing) return existing;
+
         const created = await provision.execInWorkspace(
           entry.handle,
           [
@@ -727,6 +783,11 @@ export function createActivities(deps: ActivityDeps) {
         );
 
         if (created.exitCode !== 0) {
+          // A lost create response lands here on retry: the PR exists by now.
+          if (/already exists/i.test(created.tail)) {
+            const adopted = await findPullRequest(entry.handle, entry.handle.branch);
+            if (adopted) return adopted;
+          }
           toApplicationFailure(
             Object.assign(new Error(`gh pr create failed: ${tail(created.tail, 500)}`), {
               name: 'PullRequestError',
@@ -748,7 +809,7 @@ export function createActivities(deps: ActivityDeps) {
     },
 
     /* ------------------------------------------------------------------ *
-     * D1-D3 — teardown (§6.4).
+     * D1-D3 — teardown.
      *
      * Semantics are unchanged and must stay so: these run in a non-cancellable
      * scope and NEVER fail the workflow. The three-way split exists purely so a
@@ -759,15 +820,17 @@ export function createActivities(deps: ActivityDeps) {
     async stopContainer(workspaceId: string): Promise<StopContainerResult> {
       return traced('stopContainer', { workspaceId }, async () => {
         const entry = registry.lookup(workspaceId);
-        if (!entry?.handle.containerId) return { stopped: false };
+        const payload: StopContainerResult = { stopped: false };
+        if (!entry?.handle.containerId) return payload;
         registry.setState(workspaceId, 'closing');
         try {
           await podman.removeContainer(entry.handle.containerId);
-          return { stopped: true };
+          payload.stopped = true;
         } catch (error) {
           console.error(`[stopContainer] ${workspaceId} failed:`, error);
-          return { stopped: false };
         }
+        assertPayloadSize(payload, 'stopContainer');
+        return payload;
       });
     },
 
@@ -810,9 +873,9 @@ export function createActivities(deps: ActivityDeps) {
      * Pinned. Runs a command in the live sandbox.
      *
      * Returns a capped tail plus a log path, never full output (invariant 3).
-     * Sandcastle surfaces non-zero exit codes rather than throwing, and we
-     * preserve that: a failing test suite is data the workflow branches on, not
-     * an activity failure to retry.
+     * Non-zero exit codes come back as data rather than throwing: a failing
+     * test suite is something the workflow branches on, not an activity
+     * failure to retry.
      */
     async execInSandbox(input: ExecInput): Promise<ExecResult> {
       const entry = registry.lookup(input.workspaceId);
@@ -830,14 +893,17 @@ export function createActivities(deps: ActivityDeps) {
           onLine: () => {
             seen += 1;
             ctx.heartbeat({ stage: 'exec', lines: seen });
+            registry.touch(input.workspaceId);
           },
         });
 
-        return {
+        const payload: ExecResult = {
           exitCode: result.exitCode,
           tail: tail(result.stdout, EXEC_TAIL_BYTES),
           logPath,
         };
+        assertPayloadSize(payload, 'execInSandbox');
+        return payload;
       } catch (error) {
         toApplicationFailure(error, { workspaceId: input.workspaceId, logPath });
       }
@@ -848,6 +914,36 @@ export function createActivities(deps: ActivityDeps) {
 }
 
 export type Activities = ReturnType<typeof createActivities>;
+
+/**
+ * The PR open for a branch, if there is one. Backs C4's idempotency: the
+ * lookup is `gh pr view`, which exits non-zero when no PR exists — an expected
+ * answer, not a failure.
+ */
+async function findPullRequest(
+  handle: SandboxHandle,
+  branch: string,
+): Promise<OpenPullRequestResult | undefined> {
+  const found = await provision.execInWorkspace(
+    handle,
+    ['gh', 'pr', 'view', branch, '--json', 'url,number'],
+    { idleTimeoutMs: 120_000 },
+  );
+  if (found.exitCode !== 0) return undefined;
+
+  try {
+    const parsed = JSON.parse(found.tail.trim()) as { url?: string; number?: number };
+    if (!parsed.url) return undefined;
+    const payload: OpenPullRequestResult = {
+      prUrl: parsed.url,
+      prNumber: Number.isFinite(parsed.number) ? parsed.number : undefined,
+    };
+    assertPayloadSize(payload, 'findPullRequest');
+    return payload;
+  } catch {
+    return undefined; // Unparseable answer: fall through to `gh pr create`.
+  }
+}
 
 /** Keep the last `bytes` of a string, on a line boundary where possible. */
 export function tail(text: string, bytes: number): string {
@@ -873,17 +969,11 @@ export function assertPayloadSize(value: unknown, label: string): void {
   }
 }
 
-async function writeLog(logPath: string, contents: string): Promise<void> {
-  await writeFile(logPath, contents, 'utf8');
-}
-
 /**
  * `{{KEY}}` substitution for prompt templates.
  *
- * Deliberately the whole feature. Sandcastle also pre-processed shell
- * expressions inside prompts; that is dropped rather than ported (§8.5) — a
- * prompt is data, and evaluating shell out of it inside the worker is a
- * capability nothing here needs.
+ * Deliberately the whole feature — a prompt is data, and evaluating shell out
+ * of it inside the worker is a capability nothing here needs.
  *
  * An unreplaced placeholder is left standing rather than blanked, so a missing
  * argument is visible in the rendered prompt instead of silently becoming an
@@ -896,34 +986,4 @@ export function substitute(
   return template.replace(/\{\{([A-Z0-9_]+)\}\}/g, (match, key: string) =>
     key in args ? String(args[key]) : match,
   );
-}
-
-/**
- * Single-quote for POSIX sh. Issue titles are attacker-adjacent input — they
- * come from a tracker anyone can file against — and this string is interpolated
- * into a shell command.
- */
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-/**
- * What to diff the agent's commits against.
- *
- * `origin/HEAD` is right when there is a remote, but a bind-mounted local repo
- * has none — so fall back to whichever default branch actually exists. Without
- * this, commit collection silently degrades to "the last 20 commits", which
- * includes history the agent never touched.
- */
-async function detectBaseRef(
-  exec: (cmd: string) => Promise<{ exitCode: number; stdout: string }>,
-): Promise<string> {
-  const candidates = ['origin/HEAD', 'origin/main', 'origin/master', 'main', 'master'];
-  for (const ref of candidates) {
-    const { exitCode } = await exec(`git rev-parse --verify --quiet ${ref}`);
-    if (exitCode === 0) return ref;
-  }
-  // Nothing recognisable: diff against the repo's first commit so we still
-  // report only this branch's work rather than an arbitrary window.
-  return 'HEAD~1';
 }

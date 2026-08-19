@@ -8,7 +8,7 @@
  *
  * LABELS ARE THE AUTHORITY. Sandcastle exposed no container id and accepted no
  * labels, so the old reaper had to match containers by bind-mount source and
- * keep pid-keyed ownership files on disk (findings 15/16). Creating the
+ * keep pid-keyed ownership files on disk. Creating the
  * containers ourselves makes that indirection unnecessary: every container
  * carries `sdlc.owner=<bootId>`, and a label query is the single source of
  * truth. Names are cosmetic and are never matched on.
@@ -53,6 +53,13 @@ export interface ContainerLabels {
   workspace: string;
   repo: string;
   branch: string;
+  /**
+   * The owner's pinned task queue. The reaper asks Temporal whether that queue
+   * still has a poller before touching a foreign container — a live sibling's
+   * containers are not orphans, and only the server knows which workers are
+   * actually polling.
+   */
+  queue: string;
 }
 
 export interface CreateContainerOptions {
@@ -93,11 +100,11 @@ export function containerBin(): string {
 /**
  * Reject worktree paths that live on a Windows filesystem.
  *
- * The migration plan (§3.2, §11 item 12) predicted that a `C:\...` path would
- * fail to mount or mount the wrong thing, and asked for a fail-fast check.
- * Phase 0 measured otherwise on Podman 5.8.3: `C:\...` paths translate fine and
- * mount the right directory. The check is kept, for a DIFFERENT and worse
- * reason found by the same drill (docs/phase0-findings.md 0b/0b2):
+ * A `C:\...` path was expected to fail to mount or mount the wrong thing, and
+ * the check began as a fail-fast guard against that. Measurement on Podman
+ * 5.8.3 says otherwise: `C:\...` paths translate fine and mount the right
+ * directory. The check is kept, for a DIFFERENT and worse reason found by the
+ * same drill:
  *
  *   a Windows path reaches the container through WSL's drvfs, which synthesizes
  *   permissions (everything reports 0:0 mode 0777) and refuses `chmod` from a
@@ -120,7 +127,7 @@ export function assertMountablePath(worktreePath: string): void {
       `Bind-mounting it works, but drvfs does not support chmod for a non-root user, so ` +
       `git cannot write inside the container and no commit can land. ` +
       `Move WORKTREE_ROOT onto a Linux-native filesystem (for example /home/<user>/worktrees ` +
-      `inside the WSL2 distro) and run the worker there. See docs/phase0-findings.md.`,
+      `inside the WSL2 distro) and run the worker there.`,
   );
 }
 
@@ -130,6 +137,7 @@ function labelArgs(labels: ContainerLabels): string[] {
     '--label', `sdlc.workspace=${labels.workspace}`,
     '--label', `sdlc.repo=${labels.repo}`,
     '--label', `sdlc.branch=${labels.branch}`,
+    '--label', `sdlc.queue=${labels.queue}`,
   ];
 }
 
@@ -141,14 +149,17 @@ function labelArgs(labels: ContainerLabels): string[] {
  * 100999 on the host, which owns nothing in the bind mount — every write is
  * denied and the failure surfaces much later as a permission error at commit
  * time. `--userns=keep-id` maps the invoking user through unchanged, which is
- * what makes the mount writable. Measured in docs/phase0-findings.md 0b2.
+ * what makes the mount writable.
  */
 export async function createContainer(options: CreateContainerOptions): Promise<string> {
   assertMountablePath(options.worktreePath);
 
+  // Cosmetic. Labels are the authority — but the name also makes a retried
+  // create detect its own half-completed predecessor (below).
+  const name = `sdlc-agent-${options.workspaceId}`;
   const args = [
     'create',
-    '--name', `sdlc-agent-${options.workspaceId}`, // Cosmetic. Labels are the authority.
+    '--name', name,
     ...labelArgs(options.labels),
     '--volume', `${options.worktreePath}:${CONTAINER_WORKDIR}`,
     '--workdir', CONTAINER_WORKDIR,
@@ -194,7 +205,17 @@ export async function createContainer(options: CreateContainerOptions): Promise<
         `Image "${options.image}" is not available to ${containerBin()}. Build it with npm run image:build.`,
       );
     }
-    throw error;
+    // The name encodes the workspace id, so a conflict can only be a previous
+    // attempt of THIS activity that created the container and then died before
+    // the id was recorded. Remove the half-recorded attempt and create afresh —
+    // without this the retry fails on the name and a recoverable blip becomes
+    // a failed run.
+    if (/already in use|container name .* already exists/i.test(message)) {
+      await removeContainer(name);
+      created = await execChecked(containerBin(), args, { idleTimeoutMs: START_TIMEOUT_MS });
+    } else {
+      throw error;
+    }
   }
 
   const containerId = created.tail.trim().split('\n').pop()?.trim() ?? '';
@@ -246,7 +267,7 @@ export async function inspect(containerId: string): Promise<ContainerState | und
 export interface ExecInContainerOptions extends Omit<ExecOptions, 'shell'> {
   /**
    * Run the command through `sh -c` inside the container. Off by default —
-   * argv form is preferred (findings 28/29) and is what every internal caller
+   * argv form is preferred and is what every internal caller
    * uses. Only callers that genuinely need pipes or redirection set this.
    */
   shell?: boolean;
@@ -280,7 +301,7 @@ export async function exec(
   return execStream(containerBin(), ['exec', '--env', `HOME=${CONTAINER_HOME}`, containerId, ...inner], {
     ...rest,
     // Killing the local `podman exec` client leaves the in-container process
-    // running (risk register item 5). Signal the container itself.
+    // running. Signal the container itself.
     onAbort: async () => {
       await onAbort?.();
       await killOnCancel(containerId);
@@ -297,6 +318,28 @@ export async function killOnCancel(containerId: string): Promise<void> {
   } catch (error) {
     console.warn(`[podman] kill ${containerId.slice(0, 12)} failed:`, error);
   }
+}
+
+/**
+ * Did this exec fail because the CONTAINER is gone, rather than because the
+ * command failed?
+ *
+ * The distinction is load-bearing: a command's non-zero exit is data the
+ * workflow branches on (a failing test suite), but a dead container means the
+ * sandbox is lost and the workspace must be re-provisioned. Misreading the
+ * second as the first feeds "container state improper" back to the agent as if
+ * it were test output.
+ *
+ * Matched on podman's own error text, not the exit code alone — an exec'd
+ * command can itself exit 125, so the phrase is what carries the signal.
+ */
+export function isContainerGone(outcome: { exitCode: number; tail: string }): boolean {
+  return (
+    outcome.exitCode !== 0 &&
+    /can only create exec sessions for running containers|container state improper|no such container/i.test(
+      outcome.tail,
+    )
+  );
 }
 
 /** Idempotent. A container that is already gone is a success, not an error. */
@@ -317,6 +360,8 @@ export interface OwnedContainer {
   owner: string;
   workspaceId?: string;
   branch?: string;
+  /** The owning worker's pinned task queue — its liveness is the reaper's test. */
+  queue?: string;
 }
 
 /**
@@ -326,11 +371,12 @@ export interface OwnedContainer {
  * renders a Go map — `map[sdlc.owner:abc sdlc.branch:x]`, space-separated with
  * colons — and the first version of this parser split on commas and `=`, so it
  * matched nothing. The reaper therefore listed containers, found no owner on any
- * of them, and silently reaped zero: findings 15/16 looked fixed while the
- * mechanism was inert. `{{.Label "k"}}` is not available on podman 4.9.3 either.
+ * of them, and silently reaped zero: label-based ownership looked fixed while
+ * the mechanism was inert. `{{.Label "k"}}` is not available on podman 4.9.3
+ * either.
  *
  * The `--filter` is server-side and was always correct; only the parsing was
- * wrong. Measured in the phase 4 gate (docs/phase0-findings.md P4-b).
+ * wrong, and that was measured against a real podman rather than reasoned about.
  */
 export async function listOwned(bootId?: string): Promise<OwnedContainer[]> {
   const filter = bootId ? `label=sdlc.owner=${bootId}` : 'label=sdlc.owner';
@@ -371,18 +417,9 @@ export function parseContainerList(json: string): OwnedContainer[] {
       owner,
       workspaceId: row.Labels?.['sdlc.workspace'],
       branch: row.Labels?.['sdlc.branch'],
+      queue: row.Labels?.['sdlc.queue'],
     });
   }
   return out;
 }
 
-/**
- * Every container this owner created, running or not.
- *
- * This is the mechanism that replaces the on-disk ownership files: Podman's own
- * storage already knows who owns what, so there is no second copy of the truth
- * to go stale or be written non-atomically (findings 15/16).
- */
-export async function listByOwner(bootId: string): Promise<OwnedContainer[]> {
-  return listOwned(bootId);
-}

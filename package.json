@@ -1,9 +1,9 @@
 {
-  "name": "sandcastle-temporal",
+  "name": "sdlc-harness-claude",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Durable, auditable sandboxed coding-agent execution: Sandcastle for isolation, Temporal for durability.",
+  "description": "Durable, auditable sandboxed coding-agent execution: Podman for isolation, Temporal for durability.",
   "engines": {
     "node": ">=22"
   },
@@ -40,6 +40,6 @@
     "@types/node": "^22.10.5",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
-    "vitest": "^2.1.8"
+    "vitest": "^4.1.11"
   }
 }
