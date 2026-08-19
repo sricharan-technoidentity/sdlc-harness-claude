@@ -75,7 +75,7 @@ main loop, one file at a time.**
 
 | Driver | Evidence |
 |---|---|
-| Sandcastle is pre-1.0 and moving | Pinned to `0.12.0` exactly; `docs/sandcastle-api-notes.md` must be re-verified on every bump |
+| Sandcastle is pre-1.0 and moving | Pinned to `0.12.0` exactly; `docs/runtime-notes.md` must be re-verified on every bump |
 | The seams we need are already ours | Cancellation, heartbeats, resume, and typed output are all bridged by hand in `activities.ts`; the library adds an opaque layer *between* two systems we control |
 | The error taxonomy doesn't fit | ~20 unexported Effect `TaggedError`s matched by string tag — no `instanceof`, no types, translation table in `errors.ts` exists solely to cope |
 | The findings cluster at the boundary | Findings 13–16, 20–22, 27–30 in `docs/Findings.md` live in or around Sandcastle's internals, which we cannot change |
@@ -564,7 +564,7 @@ Replace the ~25 matched-by-string Effect tags with our own small class set (same
 | `scripts/build-image.ts` | `podman build` |
 | `scripts/audit-history.ts` | Unchanged (works against the local server through the client API) |
 | `test/` | Fakes against `SandboxHandle`/`AgentRunner`; new unit tests: Kiro stream parser (golden files from Phase 0), completion token + grace window, idle watchdog, session locate/rewrite, exec tail bound, podman argv/label construction, worktree dirty-preserve, connection local profile |
-| `docs/sandcastle-api-notes.md` | Superseded banner → `docs/runtime-notes.md` after cutover |
+| `docs/runtime-notes.md` | Superseded banner → `docs/runtime-notes.md` after cutover |
 | `docs/AGENT_CONTEXT.md`, `README.md`, `docs/*.md` | Updated alongside (Cloud→local dev server, Docker→Podman, Claude→Kiro; "four seams" → "four properties") |
 | `.gitignore` | Add `.temporal/` |
 

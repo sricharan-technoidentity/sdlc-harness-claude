@@ -1,3 +1,16 @@
+> **SUPERSEDED.** This file recorded the behaviour of `@ai-hero/sandcastle` 0.12.0
+> as verified against the real package — which API surfaces existed, which did
+> not, and which claims in its docs were wrong. That dependency was removed at
+> the phase 4 cutover; the runtime now lives in `src/lib/runtime/*`.
+>
+> It is kept because it is the evidence that justified owning the runtime, and
+> because several of the notes below became requirements on the replacement.
+> Nothing here describes current behaviour. For that, read `src/lib/runtime/*`
+> and [`phase0-findings.md`](phase0-findings.md), which records what was measured
+> on the first-party stack.
+
+---
+
 # Sandcastle API notes — verified against 0.12.0
 
 Sandcastle is pre-1.0 and its README says the API is still moving. Everything below was read out of

@@ -1,8 +1,8 @@
-# Sandcastle × Temporal
+# Sandboxed agents × Temporal
 
 Durable, auditable, human-gated execution of coding agents in isolated sandboxes.
 
-[Sandcastle](https://github.com/mattpocock/sandcastle) gives a coding agent a safe place to work.
+A first-party sandbox runtime (`src/lib/runtime/*`) gives a coding agent a safe place to work.
 [Temporal](https://temporal.io) makes long-running work survive anything. Neither covers the other's
 gap, and each exposes exactly the seams needed to connect them. This repo is that connection.
 
@@ -15,12 +15,12 @@ gap, and each exposes exactly the seams needed to connect them. This repo is tha
 | `src/lib/` | The reusable core: workflow orchestration, activities, worker affinity, payload guards, orphan reaping, fan-out. Knows nothing about issues or PRs. |
 | `src/example/` | Two pipelines built on the core — `issueToPr` and CVE fleet remediation — plus the CLI clients (`worker`, `start`, `approve`). |
 | `prompts/` | The agent prompts, including the report schema and "treat as published" prose rules. |
-| `docker/` | The agent sandbox image (`Dockerfile.agent`). |
-| `test/` | 44 tests; no Docker or Cloud credentials needed. |
+| `docker/` | The agent sandbox image (`Containerfile.agent`). |
+| `test/` | 86 tests; no container engine or Cloud credentials needed. |
 | `scripts/` | Drills (`drill:agent`, `drill:resume`), the event-history audit, the bundle check. |
 | `deploy/aws/` | Provision / teardown for the verified EC2 fleet: ECR image by digest, Secrets Manager, zero-inbound security group. |
 | `demo/` | A rehearsed five-segment live demo: runbook, preflight, driver scripts. |
-| `docs/` | Deployment guide, security review, AWS verification (4 gates, 5 findings), Sandcastle API notes. |
+| `docs/` | Deployment guide, security review, AWS verification (4 gates, 5 findings), migration record and phase findings. |
 
 ---
 
@@ -29,7 +29,7 @@ gap, and each exposes exactly the seams needed to connect them. This repo is tha
 Running a coding agent unattended has two independent failure classes — and each library solves
 exactly one of them:
 
-| Unattended agent execution needs | Sandcastle | Temporal |
+| Unattended agent execution needs | The sandbox runtime | Temporal |
 |---|:---:|:---:|
 | Isolated writes (container walls around the agent) | ✅ | — |
 | Work captured as git commits | ✅ | — |
@@ -50,12 +50,12 @@ Definitions as they apply *in this repo*, not in general:
 
 | Term | What it is here | Why it matters |
 |---|---|---|
-| **Sandbox** | A Docker container with a git worktree bind-mounted into it. The agent writes to real disk, but only through container walls; its work is collected as commits. | Isolation without a sync step — and the worktree is disposable because the commits are not. |
-| **Workflow** | Deterministic orchestration code (`src/lib/workflow.ts`). Replayable by Temporal at any time; never touches Docker, disk, or the network. | Replay is what makes state durable — which is why workflow code must stay deterministic (invariant 2). |
-| **Activity** | The side-effectful half: clone, run agent, exec, publish. Owns the sandcastle import. | Everything an activity returns is serialized into event history — which is why returns are references (invariant 3). |
+| **Sandbox** | A rootless Podman container with a git worktree bind-mounted into it. The agent writes to real disk, but only through container walls; its work is collected as commits. | Isolation without a sync step — and the worktree is disposable because the commits are not. |
+| **Workflow** | Deterministic orchestration code (`src/lib/workflow.ts`). Replayable by Temporal at any time; never touches the container engine, disk, or the network. | Replay is what makes state durable — which is why workflow code must stay deterministic (invariant 2). |
+| **Activity** | The side-effectful half: clone, worktree, container, agent, exec, publish — seventeen of them. | Everything an activity returns is serialized into event history — which is why returns are references (invariant 3). |
 | **Task queue** | How work finds a worker. One shared queue (`sdlc-agents`) any worker may poll, plus one pinned queue (`sandbox-<host>-<pid>`) only its process polls. | The pinned queue routes every step of a run back to the process holding its live sandbox — TypeScript's stand-in for Go's Sessions API. |
 | **Signal / Query** | Signal = write into a running workflow (the `approve` gate). Query = read from it (the `status` line). | Approval lands in event history with reviewer and timestamp — an audit record, not a Slack message someone remembers. |
-| **Event history** | Temporal Cloud's durable record of every step, input, and result. | It is both the recovery mechanism *and* a payload surface — the one invariant 3 exists to guard. |
+| **Event history** | Temporal's durable record of every step, input, and result. | It is both the recovery mechanism *and* a payload surface — the one invariant 3 exists to guard. |
 | **Durability** | Workflow state outlives processes and hosts. Zero workers running means **paused, not lost**; a returning worker resumes everything. | The property the whole integration exists to add to agent runs. |
 
 ---
@@ -64,31 +64,32 @@ Definitions as they apply *in this repo*, not in general:
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│ WORKFLOW  (deterministic — never imports sandcastle)         │
+│ WORKFLOW  (deterministic — imports no runtime code)          │
 │   step sequencing · retry policy · test-fix loop             │
 │   approval gate · recovery from worker loss                  │
 └───────────────────────────┬──────────────────────────────────┘
                             │  proxyActivities + Signals/Queries
 ┌───────────────────────────┴──────────────────────────────────┐
-│ ACTIVITY  (side effects — owns the sandcastle import)        │
+│ ACTIVITY  (side effects — thin, composes runtime/*)          │
 │   provisionWorkspace · runAgent · execInSandbox              │
 │   publishBranch · teardownWorkspace                          │
 └───────────────────────────┬──────────────────────────────────┘
-                            │  @ai-hero/sandcastle
+                            │  src/lib/runtime/*  (first-party)
 ┌───────────────────────────┴──────────────────────────────────┐
-│ SANDBOX   git worktree on worker disk ──bind-mount──> Docker │
+│ SANDBOX   git worktree on worker disk ──bind-mount──> Podman │
 └──────────────────────────────────────────────────────────────┘
 
-Workers run on your infra. Temporal Cloud holds orchestration state only —
+Workers run on your infra. The Temporal server holds orchestration state only —
 never source code. See invariant 3.
 ```
 
 `src/lib/` is the reusable core and knows nothing about issues or PRs. `src/example/` holds two
 pipelines built on it. **To build a different pipeline, replace `example/` and leave `lib/` alone.**
 
-The two libraries meet at four seams, all verified live:
+Four properties the runtime must preserve, all verified live. They used to be seams between two
+libraries; owning the runtime turned them into behaviour enforced in code we can change:
 
-| Seam | Sandcastle side | Temporal side | Verified by |
+| Property | Runtime side | Temporal side | Verified by |
 |---|---|---|---|
 | Cancellation | `run({ signal })` | `Context.current().cancellationSignal` | cancellation drill — container reaped in ~6s |
 | Liveness | `onAgentStreamEvent` | `heartbeat()` per token | `drill:agent` — 35 heartbeats in one run |
@@ -96,7 +97,7 @@ The two libraries meet at four seams, all verified live:
 | Typed results | tagged block + schema | activity return value | report extracted and schema-validated |
 
 Seam mechanics and the API deltas they navigate:
-[docs/sandcastle-api-notes.md](docs/sandcastle-api-notes.md).
+[docs/runtime-notes.md](docs/runtime-notes.md).
 
 ---
 
@@ -107,7 +108,7 @@ Not claims — measurements. Each row links to where it was taken:
 | Property | Evidence |
 |---|---|
 | **Host terminated mid-agent-run → the PR still lands** (~3m45s recovery, cold re-clone on the survivor) | [aws-verification](docs/aws-verification.md) Gate 3 |
-| **A complete run leaves < 4 KB in Temporal Cloud** — every payload decoded and scanned for source and credential shapes | `npm run audit`, [aws-verification](docs/aws-verification.md) Gate 2 |
+| **A complete run leaves < 4 KB in event history** — every payload decoded and scanned for source and credential shapes | `npm run audit`, [aws-verification](docs/aws-verification.md) Gate 2 |
 | **Issue → PR works from a deployed worker**: cold clone of a private repo, token from Secrets Manager, 443-only egress | [aws-verification](docs/aws-verification.md) Gate 2 |
 | **Approval is durable**: the gate holds for 7 days across restarts (exercised in ~360 ms of test time) | `test/workflow.test.ts` |
 | **The fleet needs zero inbound rules** — no SSH, no bastion; access via SSM | [aws-verification](docs/aws-verification.md), [deploy/aws/](deploy/aws/) |
@@ -120,7 +121,10 @@ Bedrock first.
 
 ## Quick start
 
-Requires Node 22 (`nvm use`), Docker, and a Temporal Cloud namespace.
+Requires Node 22 (`nvm use`), Podman, and a local Temporal dev server
+(`npm run temporal:dev` then `npm run temporal:setup`). On Windows the worker must run inside
+WSL2 — a Windows-path worktree cannot hold a git commit made from a rootless container. See
+[docs/phase0-findings.md](docs/phase0-findings.md).
 
 ```bash
 nvm use                       # repo pins Node 22 via .nvmrc
@@ -130,8 +134,8 @@ cp .env.example .env          # then fill in the values
 npm run image:build           # agent sandbox image (~2 min first time)
 npm run check:connection      # gate A: both Temporal connection paths
 npm run check:bundle          # gate B: #lib/* resolves through webpack, offline
-npm test                      # 44 tests, no Docker or Cloud needed
-npm run drill:agent -- <repo> # full agent path against real Docker, no Cloud
+npm test                      # 86 tests, no container engine or Cloud needed
+npm run drill:agent -- <repo> # full agent path against real Podman, no Cloud
 npm run audit -- <id>         # prove no source/secrets reached event history
 
 npm run worker                # terminal 1
@@ -212,14 +216,14 @@ Everything else follows from these.
 
 ### 1. Git is the durable store; the worktree is a cache
 
-Every run uses `branchStrategy: { type: 'branch', branch: 'agent/<workflowId>' }`. Sandcastle's
+Every run cuts its worktree on `agent/<workflowId>`. The old library's
 other strategies (`head`, `merge-to-head`) write to the host's active branch and its README flags
 them as racy under concurrency — `lib/` rejects them.
 
 Because each attempt commits to a named branch, **losing a worker costs a local checkout, not the
 work**. Recovery is a re-clone and a `git checkout`.
 
-### 2. Workflow code never imports sandcastle
+### 2. Workflow code never imports the runtime
 
 Temporal's workflow bundler runs in a deterministic V8 isolate with no Node built-ins.
 `src/lib/workflow.ts` and `src/lib/activities.ts` share only `import type`, which erases at compile
@@ -228,7 +232,7 @@ time. `npm run check:bundle` prints the bundle contents — `src/lib/workflow.ts
 
 ### 3. Payloads carry references, never content
 
-Everything crossing the workflow/activity boundary is serialized into Temporal Cloud's event
+Everything crossing the workflow/activity boundary is serialized into Temporal's event
 history. Agent stdout, diffs, and test output are exactly the proprietary content that must not
 leave your network. So activities return `{ branch, commitShas, exitCode, logPath, summary }`, and
 full transcripts stay on the worker's disk. Enforced, not merely intended:
@@ -244,7 +248,7 @@ full transcripts stay on the worker's disk. Enforced, not merely intended:
 
 **Inputs count too.** Workflow *arguments* land in history exactly like results, and every guard
 above except the first runs only on the way out. A real leak happened here: a credentialed clone URL
-put a GitHub PAT into Temporal Cloud. The fix is that the token is never in a payload at all — the
+put a GitHub PAT into event history. The fix is that the token is never in a payload at all — the
 workflow carries a clean URL and the **worker** injects `GH_TOKEN` from its own environment at
 clone/fetch time. Verify any run with `npm run audit -- <workflow-id>` — it decodes every payload
 first (base64 makes a raw grep a false pass; see `scripts/audit-history.ts`).
@@ -290,7 +294,7 @@ Two details carry the design:
 | Worker dies holding the sandbox | `heartbeatTimeout` (2 min) detects it, then the retry hits `scheduleToStartTimeout` → re-provision from the branch. **Measured end to end: ~3m45s** — the heartbeat is the dominant term, not the 60s |
 | Worker answers but lost the workspace | `SandboxLostError` → same recovery path |
 | Agent hangs | `heartbeatTimeout` → retry resumes via `sessionId` |
-| Agent idles | Sandcastle's `AgentIdleTimeoutError` (600 s), worktree preserved, retryable |
+| Agent idles | `AgentIdleTimeoutError` (600 s) from `runtime/exec.ts`, worktree preserved, retryable |
 | Tests fail | Capped failure tail fed into the next prompt; bounded by `maxAttempts` |
 | Structured output invalid | `StructuredOutputError`, retryable with the session intact |
 | Approval never arrives | `condition()` with a 7-day timeout, then clean failure |
@@ -312,7 +316,7 @@ Each proves one property against real infrastructure. The scripts narrate themse
 
 | Drill | Command | Proves |
 |---|---|---|
-| Agent path, no Cloud | `npm run drill:agent -- <repo>` | The whole activity path (heartbeats, session capture, typed report, payload bound) against real Docker via `MockActivityEnvironment` — works offline |
+| Agent path, no Cloud | `npm run drill:agent -- <repo>` | The whole activity path (heartbeats, session capture, typed report, payload bound) against real Podman via `MockActivityEnvironment` — works offline |
 | Resume really resumes | `npm run drill:resume -- <repo>` | Run 2 recalls a secret number told only to run 1 — the conversation continued via `heartbeatDetails`, not restarted |
 | Worker loss | `kill -9` the worker mid-run, restart it | Workflow re-provisions the same branch on the new worker; commits survive; orphaned containers reaped at startup |
 | Cancellation | `temporal workflow cancel` mid-run | Container gone in seconds; teardown runs under `CancellationScope.nonCancellable`; dirty worktrees preserved for inspection |
@@ -394,7 +398,7 @@ The full security review — payload surfaces, approver identity, prompt injecti
 
 ## Testing
 
-`npm test` — 44 tests, no Docker and no Cloud credentials required.
+`npm test` — 86 tests, no container engine and no Cloud credentials required.
 
 | File | Covers |
 |---|---|
@@ -413,11 +417,11 @@ pinned activities go nowhere and the test hangs. That is affinity behaving corre
 
 | Limitation | Consequence | More |
 |---|---|---|
-| Sandcastle is pre-1.0, pinned to `0.12.0` | Re-verify [docs/sandcastle-api-notes.md](docs/sandcastle-api-notes.md) on any bump | |
+| The Kiro CLI install is not version-pinned | The vendor ships an installer, not a versioned artifact URL — `kiro-cli --version` in a built image is the only record | open |
 | Workers do not drain on SIGTERM | A planned stop discards in-flight runs. Costs **re-work, never work** — commits are on the branch, so runs re-provision and complete | [aws-verification](docs/aws-verification.md) F4: three failed fixes and the next debugging step |
 | Cross-host resume is impossible | Session JSONL is host-local; after host loss the conversation restarts. Commits survive | |
 | One clone per repo per worker | A large monorepo across many workers wants a shared cache or bare mirror | |
-| Container-in-container | Containerised workers need a mounted Docker socket or rootless Podman; the demo runs workers on the host | |
+| Container-in-container | Containerised workers need rootless Podman nested, or a socket mount; the demo runs workers on the host | |
 | Agent prose can contain short code fragments | See "The limit of invariant 3" | |
 
 ---
@@ -442,7 +446,7 @@ exercised. Treat each as an assumption until it has its own gate.
 | [docs/deployment.md](docs/deployment.md) | Who runs what; what breaks at scale; two consumption models |
 | [docs/aws-verification.md](docs/aws-verification.md) | The EC2 verification: 4 gates, 5 findings, all evidence |
 | [docs/enterprise.md](docs/enterprise.md) | Security review: gaps, ordered by what decides adoptability |
-| [docs/sandcastle-api-notes.md](docs/sandcastle-api-notes.md) | Sandcastle 0.12.0 API surface, verified against installed types |
+| [docs/runtime-notes.md](docs/runtime-notes.md) | SUPERSEDED — the Sandcastle 0.12.0 API surface as verified before removal |
 | [deploy/aws/](deploy/aws/) | Provision, build-image, teardown — the scripts that built the verified fleet |
 | [demo/RUNBOOK.md](demo/RUNBOOK.md) | The live demo: five segments, preflight, narration, retakes |
 | [prompts/](prompts/) | The agent prompts, including the report-schema and "treat as published" rules |
