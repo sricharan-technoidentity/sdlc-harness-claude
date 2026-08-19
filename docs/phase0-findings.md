@@ -489,6 +489,63 @@ running the full park-restart-release cycle against real Podman.
 
 ---
 
+## Phase 5 — found by re-measuring
+
+The verification refresh was supposed to be documentation work. Re-measuring the
+recovery claim instead of restating it found a defect and contradicted a headline
+number.
+
+### P5-a. Cancelling one exec kills the whole container (OPEN)
+
+`runtime/podman.ts` implements §11 item 5 — "cancellation must kill the in-container
+process, not just the host-side `podman exec` client" — by calling
+`podman kill --signal SIGKILL <container>`. That kills the CONTAINER, not the process.
+
+The consequence is not theoretical. Any exec that produces no output for longer than
+`heartbeatTimeout` (2 min) is cancelled by Temporal, which tears down the workspace's
+container, and every later activity in the run fails with:
+
+```
+can only create exec sessions on running containers: container state improper
+```
+
+Reproduced with `testCommand: "sleep 150 && npm test"`, but a real quiet build step — a
+long compile that prints nothing — behaves identically. The workflow ran its whole
+recovery correctly and then died on this.
+
+Not fixed: phase 5 is scoped to no new production code. The fix is to kill the exec'd
+process inside the container (`podman exec <id> kill <pid>`, or run the command under a
+wrapper whose pid is known) rather than the container itself.
+
+### P5-b. Recovery is ~6m12s, not ~3m45s
+
+The old README claimed "host terminated mid-agent-run → the PR still lands, ~3m45s
+recovery", measured on AWS + Docker + Claude Code + Temporal Cloud. Re-measured here
+(worker SIGKILLed mid-run, replacement started 11s later):
+
+```
+06:30:51  worker killed
+06:33:57  in-flight activity declared lost   (~3m06s — heartbeat detection dominates)
+06:33:57  stopContainer        -> TIMEOUT 06:34:58
+06:34:58  removeWorktree       -> TIMEOUT 06:36:00
+06:36:00  unregisterWorkspace  -> TIMEOUT 06:37:03
+06:37:03  recovery begins: createWorktree (adopting the orphan) + startContainer
+```
+
+~6m12s to re-provision. The extra ~3m over the old number is a **direct cost of the §6.4
+teardown split**: each of D1/D2/D3 is separately addressed to the dead worker's pinned
+queue, so each independently waits out its own 60s `scheduleToStartTimeout`. The old
+single `teardownWorkspace` paid that once.
+
+Worth stating plainly because the decomposition was justified on observability grounds
+and this is its price. Bounding it would mean skipping teardown when the workspace is
+already known lost, rather than discovering it three times.
+
+The full claim — "the PR still lands" — does NOT hold on this runtime today, because of
+P5-a. It is removed from the README rather than restated with a worse number.
+
+---
+
 ## Summary of deviations to fold into the work order
 
 1. §3.2 / §11 item 12 — `C:\…` volume paths work; the fail-fast path-translation
@@ -532,3 +589,7 @@ running the full park-restart-release cycle against real Podman.
     orphan otherwise makes `git worktree add` refuse and fails the run (P4-a).
 20. §3.3 — container labels must be read via `--format json`; the `{{.Labels}}` Go-map
     form is unparseable as `k=v` and made the reaper inert (P4-b).
+21. §11 item 5 — cancellation must kill the in-container PROCESS. Killing the container
+    means one cancelled exec destroys the workspace (P5-a, OPEN).
+22. §6.4 — the three-way teardown split costs ~3m of extra recovery latency after worker
+    loss, because each step waits out its own scheduleToStartTimeout (P5-b).

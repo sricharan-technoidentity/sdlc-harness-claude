@@ -18,7 +18,7 @@ gap, and each exposes exactly the seams needed to connect them. This repo is tha
 | `docker/` | The agent sandbox image (`Containerfile.agent`). |
 | `test/` | 86 tests; no container engine or Cloud credentials needed. |
 | `scripts/` | Drills (`drill:agent`, `drill:resume`), the event-history audit, the bundle check. |
-| `deploy/aws/` | Provision / teardown for the verified EC2 fleet: ECR image by digest, Secrets Manager, zero-inbound security group. |
+| `deploy/aws/` | Provision / teardown for the EC2 fleet: ECR image by digest, Secrets Manager, zero-inbound security group. **Verified on the pre-migration stack only** — not re-verified against Podman. |
 | `demo/` | A rehearsed five-segment live demo: runbook, preflight, driver scripts. |
 | `docs/` | Deployment guide, security review, AWS verification (4 gates, 5 findings), migration record and phase findings. |
 
@@ -103,19 +103,39 @@ Seam mechanics and the API deltas they navigate:
 
 ## Proven properties
 
-Not claims — measurements. Each row links to where it was taken:
+Not claims — measurements, and only ones taken on the CURRENT runtime: rootless Podman
+4.9.3 in WSL2, a local Temporal dev server, and the stand-in agent. Raw outputs are in
+[docs/verification/](docs/verification/).
 
-| Property | Evidence |
+| Property | Measurement | Evidence |
+|---|---|---|
+| **A complete run leaves < 4 KB in event history** — every payload base64-decoded and scanned for source and credential shapes | 45 payloads, 3221 bytes total, largest 255 B | [audit-verify-p5.txt](docs/verification/audit-verify-p5.txt) |
+| **Every step is separately visible, timed and retryable** | 17 distinct activity events in one run; only `prepareRepo` on the shared queue | [inventory-verify-p5.txt](docs/verification/inventory-verify-p5.txt) |
+| **The approval gate survives a server restart** — parked, server killed (port confirmed closed), restarted from `--db-filename`, released, run completed | workflow `park-p5`, state and report intact across the restart | phase 4 gate, [phase0-findings](docs/phase0-findings.md) |
+| **The agent path needs no third-party sandbox library** | `drill:agent` completes with `@ai-hero/sandcastle` deleted from `node_modules` and unresolvable | [drill-agent.txt](docs/verification/drill-agent.txt) |
+| **A conversation survives losing its container** — capture, teardown, restore into a NEW container, recall | run 2 recalled a number told only to run 1, across two containers | [drill-resume.txt](docs/verification/drill-resume.txt) |
+| **The core is reusable**: a second pipeline (CVE fleet remediation) is built on `lib/` without extending it | `remediateFleet` runs as child workflows; `lib/` has no CVE-specific code | `src/example/cve-workflows.ts`, `test/fanout.test.ts` |
+
+### Measured and NOT good news
+
+| Finding | Measurement |
 |---|---|
-| **Host terminated mid-agent-run → the PR still lands** (~3m45s recovery, cold re-clone on the survivor) | [aws-verification](docs/aws-verification.md) Gate 3 |
-| **A complete run leaves < 4 KB in event history** — every payload decoded and scanned for source and credential shapes | `npm run audit`, [aws-verification](docs/aws-verification.md) Gate 2 |
-| **Issue → PR works from a deployed worker**: cold clone of a private repo, token from Secrets Manager, 443-only egress | [aws-verification](docs/aws-verification.md) Gate 2 |
-| **Approval is durable**: the gate holds for 7 days across restarts (exercised in ~360 ms of test time) | `test/workflow.test.ts` |
-| **The fleet needs zero inbound rules** — no SSH, no bastion; access via SSM | [aws-verification](docs/aws-verification.md), [deploy/aws/](deploy/aws/) |
-| **The core is reusable**: a second pipeline (CVE fleet remediation) was built without touching `lib/` | `src/example/cve-workflows.ts` |
+| **Recovery after worker loss takes ~6m12s**, not the ~3m45s claimed on the old stack | ~3m06s to declare the in-flight activity lost, then 3 × ~61s as each split teardown step independently times out — a new cost from the §6.4 teardown split | [recovery-p5.txt](docs/verification/recovery-p5.txt) |
+| **"Host terminated mid-run → the PR still lands" no longer holds.** Recovery re-provisions correctly, then the run dies | a silent exec exceeding `heartbeatTimeout` gets cancelled, and the cancel path kills the whole CONTAINER rather than the exec'd process; every later activity fails with `container state improper` | [recovery-p5.txt](docs/verification/recovery-p5.txt) |
 
-What has **not** been proven is listed too — see [What is not validated](#what-is-not-validated),
-Bedrock first.
+### Claims removed at the phase 5 refresh
+
+These were true of the OLD stack (Sandcastle + Docker + Claude Code + Temporal Cloud)
+and have not been re-measured on this one. They are removed rather than carried
+forward, because a measurement that was never repeated is not evidence:
+
+- *Issue → PR from a deployed worker: cold clone of a private repo, token from Secrets
+  Manager, 443-only egress.* No AWS deployment exists on the new runtime, and no
+  GitHub remote has been available at any point — `openPullRequest` has never executed.
+- *The fleet needs zero inbound rules.* An AWS deployment property, unchanged by the
+  migration but not re-verified against a Podman fleet. See §4 below.
+
+What has **not** been proven is listed too — see [What is not validated](#what-is-not-validated).
 
 ---
 
@@ -291,7 +311,7 @@ Two details carry the design:
 
 | Failure | Handling |
 |---|---|
-| Worker dies holding the sandbox | `heartbeatTimeout` (2 min) detects it, then the retry hits `scheduleToStartTimeout` → re-provision from the branch. **Measured end to end: ~3m45s** — the heartbeat is the dominant term, not the 60s |
+| Worker dies holding the sandbox | `heartbeatTimeout` (2 min) detects it, then the retry hits `scheduleToStartTimeout` → re-provision from the branch. **Re-measured on the current runtime: ~6m12s** — ~3m06s to declare the in-flight activity lost, then 3 × ~61s while each split teardown step times out. And the run does not currently finish afterwards: see the phase 5 refresh above |
 | Worker answers but lost the workspace | `SandboxLostError` → same recovery path |
 | Agent hangs | `heartbeatTimeout` → retry resumes via `sessionId` |
 | Agent idles | `AgentIdleTimeoutError` (600 s) from `runtime/exec.ts`, worktree preserved, retryable |
@@ -375,7 +395,7 @@ The whole system has been deployed to AWS and verified there — not just on a l
 |---|---|
 | Who runs what, stateful-worker constraints, must/should/consider before production | [docs/deployment.md](docs/deployment.md) |
 | The 4 verification gates and 5 findings (F1 egress vs apt · F2 private-repo fetch auth · F3 holder visibility · F4 drain · F5 template self-clobber) | [docs/aws-verification.md](docs/aws-verification.md) |
-| Provision / teardown scripts: ECR image by digest, Secrets Manager, zero-inbound SG, SSM access | [deploy/aws/](deploy/aws/) |
+| Provision / teardown scripts: ECR image by digest, Secrets Manager, zero-inbound SG, SSM access (pre-migration stack; Podman deployment is a separate decision) | [deploy/aws/](deploy/aws/) |
 | A five-segment, fully rehearsed live demo with narration | [demo/RUNBOOK.md](demo/RUNBOOK.md) |
 
 Two of the five findings were real bugs invisible on a developer machine. Deploying *was* the test.
@@ -386,7 +406,7 @@ Two of the five findings were real bugs invisible on a developer machine. Deploy
 
 | Control | Mechanism |
 |---|---|
-| Three secrets (`TEMPORAL_API_KEY`, `ANTHROPIC_API_KEY`, `GH_TOKEN`) | Gitignored `.env` locally; AWS Secrets Manager when deployed. Reach the agent only as container env vars — never prompts, never payloads. |
+| Three secrets (`TEMPORAL_API_KEY`, `KIRO_API_KEY`, `GH_TOKEN`) | Gitignored `.env` locally; AWS Secrets Manager when deployed. Reach the agent only as container env vars — never prompts, never payloads. |
 | `GH_TOKEN` never on the host | `gh` runs **inside** the sandbox; git authenticates via a credential helper reading the container env |
 | Commit-time guard | Pre-commit hook blocks env files and scans staged content for key shapes (`sk-ant-`, `ghp_`, JWT, AWS) — `.gitignore` alone does not stop `git add -f` |
 

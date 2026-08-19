@@ -18,7 +18,10 @@ The sandbox runtime is **first-party** — `src/lib/runtime/*` owns containers, 
 invocation and sessions. It replaced `@ai-hero/sandcastle`, which supplied isolation but sat as
 an opaque layer between two systems this repo already controls.
 
-**Status:** proof-of-concept. Not production. The migration described in
+**Status:** proof-of-concept. Not production. Verification status is split: the
+properties re-measured on the current runtime are in §7, and so are the ones that were
+only ever measured on the pre-migration stack. One property that used to pass now
+FAILS (P5-a) — read §7 before quoting anything from this repo. The migration described in
 `docs/temporal-native-migration.md` has **completed its cutover**: Sandcastle is removed, the
 container engine is Podman, the agent is Kiro CLI, orchestration runs against a local dev
 server, and the five coarse activities are now seventeen fine-grained ones.
@@ -260,24 +263,54 @@ temporal operator search-attribute create --namespace sdlc --name SdlcRepo --typ
 
 ## 7. Verified vs. not validated
 
-**Verified on AWS (2 workers, 4 gates):**
+### Verified on the CURRENT runtime (rootless Podman + local dev server + stand-in agent)
 
-| Gate | Result |
+Raw outputs in [`verification/`](verification/).
+
+| Property | Result |
 |---|---|
-| Workers register with distinct pinned queues | pass |
+| Every §6 step separately visible | pass — 17 distinct activity events, only `prepareRepo` shared |
+| A run leaves < 4 KB in event history | pass — 45 payloads, 3221 B, largest 255 B |
+| Approval gate survives a server restart | pass — parked, server killed, restarted, released, completed |
+| Agent path needs no third-party sandbox library | pass — `drill:agent` green with the package deleted |
+| Conversation survives losing its container | pass — `drill:resume` recalled across two containers |
+| Recovery after worker loss re-provisions | pass, but **~6m12s** (was ~3m45s on the old stack) |
+| Worker lost mid-run → run still completes | **FAIL — open (P5-a)**, see below |
+| Graceful drain honours policy | **fail — open (F4)**, unchanged by the migration |
+
+### Verified on the PRE-MIGRATION stack only — not re-measured
+
+These were measured on Sandcastle + Docker + Claude Code + Temporal Cloud. They are
+listed separately because nothing has re-established them here:
+
+| Gate | Old result |
+|---|---|
+| Workers register with distinct pinned queues | pass (2-worker AWS fleet) |
 | Issue → PR from deployed worker (cold clone, Secrets Manager token, 443-only egress) | pass (PR #5) |
-| Host terminated mid-agent-run → PR still lands | pass (PR #6, 3m47s recovery) |
-| Graceful drain honours policy | **fail — open (F4)** |
+| Host terminated mid-agent-run → PR still lands | pass (PR #6, 3m47s) — **contradicted on the new runtime, see P5-a** |
 
-**Not validated — treat as assumptions:**
+### Not validated — treat as assumptions
 
-- **Bedrock/Vertex inference path never run.** Every verified run called `api.anthropic.com`
-  with a consumer key. This is the #1 enterprise blocker.
-- **Workflow versioning absent.** The 7-day approval gate guarantees deploys land mid-execution;
-  `patched()` / Worker Versioning has never been exercised against a parked workflow.
+- **P5-a: cancelling one exec kills the whole container.** A step that goes quiet for
+  longer than `heartbeatTimeout` (2 min) is cancelled, and the cancel path SIGKILLs the
+  container rather than the exec'd process, so every later activity fails with
+  `container state improper`. This is why "worker lost mid-run → run completes" fails.
+  §11 item 5 asked for the in-container *process* to be killed; the implementation kills
+  the container.
+- **`openPullRequest` (C4) has never executed.** No GitHub remote has been available at
+  any point, so the PR-opening step is the one §6 activity with zero live coverage.
+- **The agent is a stand-in.** `test/fixtures/kiro/` is empty; §4.2 items 1, 4 and 5 are
+  unanswered. Kiro's flag surface is verified against the real CLI 2.18.1; its output
+  shape is not. Removing Sandcastle also removed Claude Code — the only agent this repo
+  has ever run real work through.
+- **Bedrock/Vertex inference path never run.** Compounded now: the agent itself changed.
+- **Workflow versioning absent.** The 7-day approval gate guarantees deploys land
+  mid-execution; `patched()` / Worker Versioning has never been exercised against a
+  parked workflow.
 - **Concurrency unbounded** (Temporal default 100 activities/worker).
-- **Cross-host agent resume impossible** (session JSONL is host-local).
-- **Fleet > 2 workers not demonstrated.**
+- **Cross-host agent resume impossible** — the session store is captured to the worker's
+  own disk, so a different host cannot restore it.
+- **Fleet > 2 workers not demonstrated**, and never on Podman.
 
 ---
 

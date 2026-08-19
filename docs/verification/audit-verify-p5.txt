@@ -1,0 +1,18 @@
+workflow : verify-p5
+payloads : 45
+decoded  : 3221 bytes
+
+  [ok]   Anthropic key
+  [ok]   GitHub PAT
+  [ok]   JWT / Temporal key
+  [ok]   AWS key id
+  [ok]   Fenced code block
+  [ok]   Unified diff hunk
+  [ok]   Multi-line source
+
+largest payloads:
+     255 bytes  {"workspaceId":"e4292380-b09f-4eed-88a1-17d1ac47a355","promptFile":"prompts/implement-issue.md","promptArgs":{…
+     208 bytes  {"exitCode":0,"completionSignal":"<promise>COMPLETE</promise>","sessionId":"68cd73f3-2af2-4109-ba57-637f454dbe…
+     208 bytes  {"branch":"agent/issue-6-verify-p5","attempts":1,"reports":[{"summary":"dummy run completed","filesChanged":[]…
+
+AUDIT PASSED — event history carries references only.

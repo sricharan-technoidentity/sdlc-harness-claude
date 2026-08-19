@@ -1,3 +1,19 @@
+> **SCOPE NOTE (phase 5 verification refresh).** Everything below was measured on the
+> PRE-MIGRATION stack: `@ai-hero/sandcastle` + Docker + Claude Code CLI + Temporal Cloud.
+> None of it has been re-verified against the current runtime (rootless Podman + Kiro CLI
+> + local dev server), and this document has deliberately NOT been rewritten to imply
+> otherwise.
+>
+> Deploying the local-server topology — or a Podman fleet — is a separate decision and is
+> explicitly out of scope for phase 5. Two things that would have to be settled first:
+> rootless Podman inside a containerised worker (nested user namespaces), and where
+> orchestration state lives once Temporal Cloud is no longer the default.
+>
+> Re-measured properties, and the ones that no longer hold, are in
+> [`phase0-findings.md`](phase0-findings.md) and the README's proven-properties table.
+
+---
+
 # Deploying this, and how others consume it
 
 Three questions this answers: do you always need workers running, what changes when you deploy for
