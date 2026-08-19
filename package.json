@@ -28,7 +28,6 @@
     "drill:resume": "tsx --env-file=.env scripts/resume-drill.ts"
   },
   "dependencies": {
-    "@ai-hero/sandcastle": "0.12.0",
     "@standard-schema/spec": "^1.1.0",
     "@temporalio/activity": "^1.14.0",
     "@temporalio/client": "^1.14.0",
