@@ -8,7 +8,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { RollingTail, execStream } from '#lib/runtime/exec';
-import { assertMountablePath } from '#lib/runtime/podman';
+import { assertMountablePath, parseContainerList } from '#lib/runtime/podman';
 import { redact } from '#lib/errors';
 import { __setBootIdForTest, __setUniqueTaskQueueForTest, bootId, uniqueTaskQueue } from '#lib/affinity';
 
@@ -196,5 +196,47 @@ describe('affinity (finding 14 — pid is 1 inside a container)', () => {
     __setBootIdForTest(undefined);
     const queue = uniqueTaskQueue();
     expect(queue.endsWith(bootId())).toBe(true);
+  });
+});
+
+describe('parseContainerList (phase 4 P4-b — the reaper was inert)', () => {
+  // Shape podman 4.9.3 actually emits for `ps --format json`.
+  const json = JSON.stringify([
+    {
+      Id: 'a'.repeat(64),
+      Labels: {
+        'io.buildah.version': '1.33.7',
+        'sdlc.owner': 'owner-1',
+        'sdlc.workspace': 'ws-1',
+        'sdlc.branch': 'agent/issue-1',
+      },
+    },
+    { Id: 'b'.repeat(64), Labels: { 'sdlc.owner': 'owner-2' } },
+    { Id: 'c'.repeat(64), Labels: { 'other.label': 'x' } }, // no owner — ignored
+  ]);
+
+  it('reads the owner label out of the JSON form', () => {
+    const rows = parseContainerList(json);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.owner).toBe('owner-1');
+    expect(rows[0]!.workspaceId).toBe('ws-1');
+    expect(rows[0]!.branch).toBe('agent/issue-1');
+  });
+
+  it('skips containers with no sdlc owner rather than inventing one', () => {
+    expect(parseContainerList(json).map((r) => r.owner)).not.toContain(undefined);
+  });
+
+  it('does NOT parse the Go-map template form — the bug this replaced', () => {
+    // `{{.Labels}}` renders `map[sdlc.owner:x]`: colons, space-separated. The
+    // previous parser split on `,` and `=`, matched nothing, and the reaper
+    // silently removed zero containers while looking healthy.
+    expect(parseContainerList('map[sdlc.owner:owner-1]')).toEqual([]);
+  });
+
+  it('tolerates junk instead of throwing — a reaper that cannot parse must still start', () => {
+    expect(parseContainerList('')).toEqual([]);
+    expect(parseContainerList('not json at all')).toEqual([]);
+    expect(parseContainerList('[{"Id":"short"}]')).toEqual([]);
   });
 });

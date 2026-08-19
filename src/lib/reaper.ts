@@ -26,8 +26,7 @@
  * live worker's — established by asking the containers, not the filesystem.
  */
 import { bootId } from '#lib/affinity';
-import { listByOwner, removeContainer, containerBin } from '#lib/runtime/podman';
-import { execStream } from '#lib/runtime/exec';
+import { listByOwner, listOwned, removeContainer } from '#lib/runtime/podman';
 
 /**
  * Owner ids seen as live. A worker publishes its own on startup and refreshes
@@ -36,37 +35,6 @@ import { execStream } from '#lib/runtime/exec';
  */
 export function ownerId(): string {
   return bootId();
-}
-
-interface LabelledContainer {
-  id: string;
-  owner: string;
-}
-
-/** Every sdlc container on this host, with its owner label. */
-async function allSdlcContainers(): Promise<LabelledContainer[]> {
-  const result = await execStream(
-    containerBin(),
-    ['ps', '-a', '--filter', 'label=sdlc.owner', '--format', '{{.ID}}\t{{.Labels}}'],
-    { idleTimeoutMs: 60_000, tailBytes: 64 * 1024 },
-  );
-  if (result.exitCode !== 0) {
-    console.warn('[reaper] could not list containers:', result.tail.trim());
-    return [];
-  }
-
-  const out: LabelledContainer[] = [];
-  for (const line of result.tail.split('\n')) {
-    const [id, labels = ''] = line.trim().split('\t');
-    if (!id || !/^[0-9a-f]{12,64}$/.test(id)) continue;
-    const owner = labels
-      .split(',')
-      .map((pair) => pair.split('='))
-      .find(([key]) => key?.trim() === 'sdlc.owner')?.[1]
-      ?.trim();
-    if (owner) out.push({ id, owner });
-  }
-  return out;
 }
 
 /**
@@ -85,7 +53,7 @@ export async function reapOrphans(liveOwners: string[] = []): Promise<number> {
   const mine = ownerId();
   const live = new Set([mine, ...liveOwners]);
 
-  const containers = await allSdlcContainers();
+  const containers = await listOwned();
   let reaped = 0;
 
   for (const { id, owner } of containers) {

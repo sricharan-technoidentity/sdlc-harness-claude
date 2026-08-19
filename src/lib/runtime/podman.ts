@@ -314,8 +314,66 @@ export async function removeContainer(containerId: string): Promise<void> {
 
 export interface OwnedContainer {
   id: string;
+  owner: string;
   workspaceId?: string;
   branch?: string;
+}
+
+/**
+ * Containers carrying an sdlc owner label, optionally narrowed to one owner.
+ *
+ * Uses `--format json`, NOT a Go template over `{{.Labels}}`. That template
+ * renders a Go map — `map[sdlc.owner:abc sdlc.branch:x]`, space-separated with
+ * colons — and the first version of this parser split on commas and `=`, so it
+ * matched nothing. The reaper therefore listed containers, found no owner on any
+ * of them, and silently reaped zero: findings 15/16 looked fixed while the
+ * mechanism was inert. `{{.Label "k"}}` is not available on podman 4.9.3 either.
+ *
+ * The `--filter` is server-side and was always correct; only the parsing was
+ * wrong. Measured in the phase 4 gate (docs/phase0-findings.md P4-b).
+ */
+export async function listOwned(bootId?: string): Promise<OwnedContainer[]> {
+  const filter = bootId ? `label=sdlc.owner=${bootId}` : 'label=sdlc.owner';
+  const result = await execStream(
+    containerBin(),
+    ['ps', '-a', '--filter', filter, '--format', 'json'],
+    { idleTimeoutMs: 60_000, tailBytes: 4 * 1024 * 1024 },
+  );
+  if (result.exitCode !== 0) {
+    console.warn(`[podman] could not list containers: ${result.tail.trim().slice(0, 200)}`);
+    return [];
+  }
+
+  return parseContainerList(result.tail);
+}
+
+/** Exported for testing: the JSON shape podman actually emits. */
+export function parseContainerList(json: string): OwnedContainer[] {
+  const start = json.indexOf('[');
+  if (start < 0) return [];
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json.slice(start));
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+
+  const out: OwnedContainer[] = [];
+  for (const entry of parsed) {
+    const row = entry as { Id?: string; ID?: string; Labels?: Record<string, string> };
+    const id = row.Id ?? row.ID;
+    const owner = row.Labels?.['sdlc.owner'];
+    if (!id || !owner) continue;
+    out.push({
+      id,
+      owner,
+      workspaceId: row.Labels?.['sdlc.workspace'],
+      branch: row.Labels?.['sdlc.branch'],
+    });
+  }
+  return out;
 }
 
 /**
@@ -326,37 +384,5 @@ export interface OwnedContainer {
  * to go stale or be written non-atomically (findings 15/16).
  */
 export async function listByOwner(bootId: string): Promise<OwnedContainer[]> {
-  const result = await execStream(
-    containerBin(),
-    [
-      'ps', '-a',
-      '--filter', `label=sdlc.owner=${bootId}`,
-      '--format', '{{.ID}}\t{{.Labels}}',
-    ],
-    { idleTimeoutMs: 60_000, tailBytes: 64 * 1024 },
-  );
-  if (result.exitCode !== 0) return [];
-
-  return result.tail
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith('…['))
-    .map((line) => {
-      const [id, labels = ''] = line.split('\t');
-      return {
-        id: id!,
-        workspaceId: labelValue(labels, 'sdlc.workspace'),
-        branch: labelValue(labels, 'sdlc.branch'),
-      };
-    })
-    .filter((entry) => /^[0-9a-f]{12,64}$/.test(entry.id));
-}
-
-/** Podman renders labels as a comma-separated `k=v` list. */
-function labelValue(labels: string, key: string): string | undefined {
-  for (const pair of labels.split(',')) {
-    const [k, ...rest] = pair.split('=');
-    if (k?.trim() === key) return rest.join('=').trim() || undefined;
-  }
-  return undefined;
+  return listOwned(bootId);
 }
