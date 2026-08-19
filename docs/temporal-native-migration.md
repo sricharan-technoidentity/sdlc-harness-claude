@@ -1,7 +1,8 @@
 # Migration: from `@ai-hero/sandcastle` to a first-party, Temporal-native sandbox runtime — **Podman + Kiro CLI + local Temporal dev server**
 
-**Status:** in progress — **Phases 1, 2 and 3 gates passed**; Phase 0's Kiro fixtures are
-still missing, so the agent and session work was built and gated against a stand-in.
+**Status:** **cutover complete — all four phase gates passed.** `@ai-hero/sandcastle` is
+removed. Phase 0's Kiro fixtures are still missing, so the agent and session work was
+built and gated against a stand-in.
 
 Phase 1 (container + worktree runtime, activities A2-A5 and D1-D3) is verified on
 Podman + a local dev server inside WSL2: `sandboxSmoke` completes with A2-A5 as four
@@ -24,6 +25,13 @@ deletes `runAgent`. `drill:resume` passes across two separate containers; a full
 it: `--userns=keep-id` leaves `HOME` empty so nothing can write to `~` (P3-a), and B2
 was asking the container rather than the worker whether a session existed, which
 silently downgraded every run to a fresh conversation (P3-b).
+
+Phase 4 removed the dependency and fixed repo.ts credential handling, the §8.6 error
+table, the image (Kiro, `podman build`) and the env renames. Its gate found two more
+defects, both invisible to every test: recovery collided with the orphaned worktree it
+was recovering from (P4-a), and the label-based reaper had never actually reaped
+anything because `{{.Labels}}` renders a Go map the parser could not read (P4-b). Both
+fixed and verified live.
 
 | Phase 0 part | State (2026-08-18) |
 |---|---|

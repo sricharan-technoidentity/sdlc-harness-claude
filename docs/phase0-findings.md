@@ -426,6 +426,69 @@ repo, not GitHub, so C2 correctly skipped the PR). B3 is proven by
 
 ---
 
+## Phase 4 — found by the cutover gate
+
+### P4-a. Recovery collided with the orphan it was recovering from
+
+The park-restart-release gate exposed this. Sequence, from event history:
+
+```
+SIGNAL approve
+detectPublishBase   -> TIMEOUT (schedule-to-start)
+stopContainer       -> TIMEOUT
+removeWorktree      -> TIMEOUT
+unregisterWorkspace -> TIMEOUT
+prepareRepo + createWorktree -> ACTIVITY_TASK_FAILED -> WORKFLOW FAILED
+```
+
+The restarted worker has a new bootId, so the old pinned queue has no poller and
+every pinned activity times out at 60s — the dead-worker detector working
+correctly. `isSandboxLost()` then triggers recovery, which re-provisions the SAME
+branch. But the dead worker's worktree is still on disk holding that branch,
+because its teardown was addressed to the queue that no longer answers. git:
+
+```
+fatal: 'agent/issue-4-park-p4' is already used by worktree at '/…/<old-id>'
+```
+
+`WorktreeError` is retryable, so it burned three attempts and failed the run. **A
+recoverable worker loss became an unrecoverable workflow** — the exact property
+the design exists to provide.
+
+Fixed by ADOPTING the existing worktree (A3 / `runtime/worktree.ts`). Adoption
+rather than prune-and-recreate because the orphan may hold uncommitted work, the
+same work D2's preserve rule protects; the commits are on the branch either way.
+The A3 result carries `adopted`, so inheriting another worker's directory is
+visible in history rather than silent.
+
+Verified: the re-run completed, with the worker logging
+`[createWorktree] adopted the existing worktree at … for agent/issue-5-park-p5`.
+
+### P4-b. The label-based reaper had never reaped anything
+
+Found while diagnosing P4-a, and the more serious of the two. `podman ps
+--format '{{.Labels}}'` renders a Go **map** — `map[sdlc.owner:abc
+sdlc.branch:x]`, colon-separated — and the parser written in phase 1 split on
+`,` and `=`. It matched nothing, on every container, always.
+
+So the reaper listed containers, found an owner label on none of them, removed
+zero, and logged nothing. **Findings 15/16 have only appeared fixed since phase
+1.** The `--filter` was always correct (it is evaluated server-side); only the
+parsing was wrong, which is why the mechanism looked healthy.
+
+`{{.Label "k"}}` is not available on podman 4.9.3, so `--format json` is used
+instead. Verified live: the next worker start logged
+`[reaper] removed orphaned container 2ffadeeaffc5 (owner 11b…)`, collecting the
+orphan it had been ignoring. The regression test asserts the Go-map form parses
+to nothing, so the old bug cannot return quietly.
+
+**Worth generalising:** both defects were invisible to every test and to normal
+operation. One made recovery fail only when an orphan existed; the other made a
+cleanup mechanism silently do nothing. Neither would have been found without
+running the full park-restart-release cycle against real Podman.
+
+---
+
 ## Summary of deviations to fold into the work order
 
 1. §3.2 / §11 item 12 — `C:\…` volume paths work; the fail-fast path-translation
@@ -465,3 +528,7 @@ repo, not GitHub, so C2 correctly skipped the PR). B3 is proven by
     explicitly or every write to `~` fails, including Kiro's session store (P3-a).
 18. §6.2 / §8.3 — B2's "find session on host" must check the WORKER's captured store,
     not the container's; asking the container always answers no (P3-b).
+19. §7.1 — recovery must ADOPT an existing worktree for the branch; a dead worker's
+    orphan otherwise makes `git worktree add` refuse and fails the run (P4-a).
+20. §3.3 — container labels must be read via `--format json`; the `{{.Labels}}` Go-map
+    form is unparseable as `k=v` and made the reaper inert (P4-b).
