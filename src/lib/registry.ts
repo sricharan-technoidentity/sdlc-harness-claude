@@ -9,7 +9,6 @@
  * Nothing here is durable, and that is fine: the durable state is the git
  * branch (invariant 1). Losing this Map costs a re-provision, not the work.
  */
-import type { Sandbox } from '@ai-hero/sandcastle';
 import * as podman from '#lib/runtime/podman';
 import * as worktree from '#lib/runtime/worktree';
 import type { SandboxHandle } from '#lib/runtime/provision';
@@ -26,11 +25,6 @@ export type WorkspaceState = 'provisioning' | 'ready' | 'closing';
 export interface WorkspaceEntry {
   handle: SandboxHandle;
   state: WorkspaceState;
-  /**
-   * Sandcastle sandbox for the agent path, which is NOT migrated yet.
-   * Phase 2 removes this field along with the dependency (migration doc §12).
-   */
-  legacySandbox?: Sandbox;
   createdAt: number;
   lastUsedAt: number;
 }
@@ -45,11 +39,10 @@ const workspaces = new Map<string, WorkspaceEntry>();
 const IDLE_TIMEOUT_MS = 60 * 60 * 1000; // 1 hour
 const SWEEP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 
-export function register(handle: SandboxHandle, legacySandbox?: Sandbox): void {
+export function register(handle: SandboxHandle): void {
   const now = Date.now();
   workspaces.set(handle.workspaceId, {
     handle,
-    legacySandbox,
     state: 'provisioning',
     createdAt: now,
     lastUsedAt: now,
@@ -102,12 +95,8 @@ export async function teardown(workspaceId: string): Promise<{ preservedWorktree
 
   let preserved: { preservedWorktreePath?: string } = {};
   try {
-    if (entry.legacySandbox) {
-      preserved = await entry.legacySandbox.close();
-    } else {
-      if (entry.handle.containerId) await podman.removeContainer(entry.handle.containerId);
-      preserved = await worktree.removeWorktree(entry.handle.repoPath, entry.handle.worktreePath);
-    }
+    if (entry.handle.containerId) await podman.removeContainer(entry.handle.containerId);
+    preserved = await worktree.removeWorktree(entry.handle.repoPath, entry.handle.worktreePath);
   } catch (error) {
     console.error(`[registry] teardown of ${workspaceId} failed:`, error);
   } finally {

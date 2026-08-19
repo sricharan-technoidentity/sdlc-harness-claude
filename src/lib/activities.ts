@@ -1,19 +1,12 @@
 /**
- * Activity implementations — the ONLY side of the boundary that may import
- * sandcastle, touch the filesystem, or start containers.
+ * Activity implementations — the ONLY side of the boundary that may touch the
+ * filesystem or start containers.
  *
- * Exposed as a factory so the sandbox provider and paths are injectable: tests
- * substitute a fake provider without Docker, and swapping `docker()` for
- * `vercel()` is a call-site change rather than an edit here.
+ * Exposed as a factory so the runtime and paths are injectable: tests substitute
+ * fakes without Podman, and the drills point it at a stand-in agent binary
+ * without editing anything here.
  */
 import { Context } from '@temporalio/activity';
-// TYPE-ONLY, and deliberately so: these erase at compile time, so importing
-// them does not put Sandcastle in this module's runtime graph. The two
-// superseded activities that need the real functions load them lazily (see
-// `legacySandcastle` below), which is what lets the first-party run path —
-// A2-A5, B1, B4, D1-D3 — execute in a process that never loads Sandcastle at
-// all. That is the phase 2 gate, and `npm run drill:agent` is what proves it.
-import type { AgentProvider, SandboxProvider } from '@ai-hero/sandcastle';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -58,8 +51,6 @@ import type {
   ExecResult,
   PrepareRepoInput,
   PrepareRepoResult,
-  ProvisionWorkspaceInput,
-  PublishInput,
   PublishResult,
   RemoveWorktreeInput,
   RemoveWorktreeResult,
@@ -68,21 +59,10 @@ import type {
   StopContainerResult,
   VerifyWorkspaceInput,
   VerifyWorkspaceResult,
-  WorkspaceHandle,
 } from '#lib/types';
 
 export interface ActivityDeps {
-  /**
-   * Sandcastle providers for the SUPERSEDED coarse activities.
-   *
-   * Optional since phase 2: the first-party path needs neither, and requiring
-   * them would force every caller to import Sandcastle just to construct the
-   * deps — which is precisely what the phase 2 gate says the run path must not
-   * do. Kept selectable for rollback until phase 4 (migration doc §12).
-   */
-  sandbox?: SandboxProvider;
-  agent?: AgentProvider;
-  /** First-party agent runner (phase 2). What B4 invokes. */
+  /** The agent. What B4 invokes. */
   agentRunner: AgentRunner;
   /** Extra bind mounts for every workspace container. */
   containerMounts?: { source: string; target: string; readOnly?: boolean }[];
@@ -129,15 +109,6 @@ async function traced<T>(
   }
 }
 
-/**
- * Load Sandcastle only if a superseded activity actually runs.
- *
- * Deleted entirely at phase 4 along with the dependency.
- */
-async function legacySandcastle() {
-  return import('@ai-hero/sandcastle');
-}
-
 /** Pinned activities all start the same way: find the workspace or declare it lost. */
 function requireWorkspace(workspaceId: string) {
   const entry = registry.lookup(workspaceId);
@@ -150,34 +121,17 @@ export function createActivities(deps: ActivityDeps) {
   const image = deps.image ?? process.env.AGENT_IMAGE ?? process.env.SANDCASTLE_IMAGE ?? 'sdlc-agent:latest';
 
   /**
-   * Run a shell command in a workspace, whichever runtime owns it.
-   *
-   * During phases 1-3 both exist: workspaces built by A3/A4 run on our podman
-   * runtime, and workspaces built by the legacy `provisionWorkspace` still run
-   * on Sandcastle. Callers should not care, so the difference is resolved here
-   * rather than at each call site. Phase 4 deletes the second branch.
+   * Run a shell command in a workspace.
    *
    * Shell form is used deliberately: these commands come from pipeline authors
-   * (`npm test`, `git push … 2>&1`) and rely on redirection.
+   * (`npm test`, `git push … 2>&1`) and rely on redirection. The runtime's own
+   * calls use argv form instead (findings 28/29).
    */
   const workspaceExec = async (
-    entry: { handle: SandboxHandle; legacySandbox?: { exec: Function } },
+    entry: { handle: SandboxHandle },
     command: string,
     options: { logPath?: string; onLine?: (line: string) => void; signal?: AbortSignal } = {},
   ): Promise<{ exitCode: number; stdout: string }> => {
-    if (entry.legacySandbox) {
-      const lines: string[] = [];
-      const result = await entry.legacySandbox.exec(command, {
-        onLine: (line: string) => {
-          lines.push(line);
-          options.onLine?.(line);
-        },
-      });
-      const combined = lines.length > 0 ? lines.join('\n') : (result.stdout ?? '');
-      if (options.logPath) await writeLog(options.logPath, combined);
-      return { exitCode: result.exitCode, stdout: combined };
-    }
-
     const result = await provision.execInWorkspace(entry.handle, command, {
       shell: true,
       logPath: options.logPath,
@@ -842,82 +796,7 @@ export function createActivities(deps: ActivityDeps) {
       });
     },
 
-    /**
-     * Runs on the SHARED queue: any live worker may serve it. That is precisely
-     * how a workflow finds a healthy host after losing the previous one.
-     *
-     * Returns the unique queue of whichever worker won, and the workflow pins
-     * everything downstream to it.
-     *
-     * SUPERSEDED by A2-A5 above, which `withWorkspace` now uses. Kept for the
-     * un-migrated agent path and as the Phase 1-3 rollback (migration doc §12);
-     * Phase 4 deletes it with the Sandcastle dependency.
-     */
-    async provisionWorkspace(input: ProvisionWorkspaceInput): Promise<WorkspaceHandle> {
-      const ctx = Context.current();
-      if (!deps.sandbox) {
-        throw Object.assign(
-          new Error(
-            `provisionWorkspace needs the Sandcastle sandbox provider, which this worker was not ` +
-              `given. Use the A2-A5 chain (prepareRepo/createWorktree/startContainer/verifyWorkspace).`,
-          ),
-          { name: 'ConfigDirError' },
-        );
-      }
-      try {
-        // Sandcastle's createSandbox() takes a local repo dir, not a URL, so
-        // cloning is ours to own (see docs/sandcastle-api-notes.md).
-        const repoPath = await ensureRepo({
-          repoUrl: input.repoUrl,
-          repoRoot: deps.repoRoot,
-          onProgress: (stage) => ctx.heartbeat({ stage }),
-        });
 
-        ctx.heartbeat({ stage: 'creating-sandbox' });
-
-        const { createSandbox } = await legacySandcastle();
-        const sandbox = await createSandbox({
-          cwd: repoPath,
-          branch: input.branch,
-          baseBranch: input.baseRef,
-          sandbox: deps.sandbox,
-        });
-
-        const workspaceId = randomUUID();
-        registry.register(
-          {
-            workspaceId,
-            branch: sandbox.branch,
-            baseRef: input.baseRef ?? 'HEAD',
-            repoPath,
-            worktreePath: sandbox.worktreePath,
-          },
-          sandbox,
-        );
-        registry.setState(workspaceId, 'ready');
-
-        console.log(`[provision] ${workspaceId} on ${sandbox.branch} (${sandbox.worktreePath})`);
-
-        return { workspaceId, taskQueue: uniqueTaskQueue(), branch: sandbox.branch };
-      } catch (error) {
-        toApplicationFailure(error, { repoUrl: input.repoUrl, branch: input.branch });
-      }
-    },
-
-    /** Pinned. Idempotent: tearing down an unknown workspace is a no-op, not an error. */
-    async teardownWorkspace(workspaceId: string): Promise<void> {
-      try {
-        const { preservedWorktreePath } = await registry.teardown(workspaceId);
-        if (preservedWorktreePath) {
-          // Uncommitted changes survived; worth knowing when debugging a failure.
-          console.warn(`[teardown] ${workspaceId} preserved worktree at ${preservedWorktreePath}`);
-        }
-      } catch (error) {
-        // Never fail a workflow on cleanup — the container is already orphaned
-        // at worst, and the reaper will collect it.
-        console.error(`[teardown] ${workspaceId} failed:`, error);
-      }
-    },
 
     /**
      * Pinned. Runs a command in the live sandbox.
@@ -957,101 +836,6 @@ export function createActivities(deps: ActivityDeps) {
     },
 
 
-    /**
-     * Pinned. Pushes the branch and opens a PR.
-     *
-     * Runs `gh` INSIDE the sandbox, so GH_TOKEN only ever exists in the
-     * container's environment — it is never needed on the host and never
-     * touches a Temporal payload.
-     *
-     * Falls back to local mode when the repo has no GitHub remote, which is the
-     * normal path for the demo fixture. The branch is still pushed and
-     * reviewable; only the PR step is skipped.
-     */
-    async publishBranch(input: PublishInput): Promise<PublishResult> {
-      const entry = registry.lookup(input.workspaceId);
-      if (!entry) throw sandboxLost(input.workspaceId, uniqueTaskQueue());
-
-      const ctx = Context.current();
-      try {
-        ctx.heartbeat({ stage: 'collecting-commits' });
-
-        // Commits the agent added on top of the branch point. Falls back to the
-        // repo's default branch when there is no remote to compare against.
-        const base = await detectBaseRef((cmd) => workspaceExec(entry, cmd));
-        const log = await workspaceExec(entry, `git log --format=%H ${base}..HEAD`);
-        const commitShas = log.stdout
-          .split('\n')
-          .map((s) => s.trim())
-          .filter((s) => /^[0-9a-f]{7,40}$/.test(s));
-
-        // Check for a remote BEFORE trying to use one. Bind-mounted worktrees
-        // share the parent repo's .git, so in local mode the commits are
-        // already in the repo the operator is looking at — there is nothing to
-        // push, and attempting it fails with "'origin' does not appear to be a
-        // git repository".
-        const origin = await workspaceExec(entry, 'git remote get-url origin 2>/dev/null');
-        if (origin.exitCode !== 0) {
-          console.log(
-            `[publish] no remote — ${commitShas.length} commit(s) already on ${entry.handle.branch} in the local repo`,
-          );
-          return { branch: entry.handle.branch, mode: 'local', commitShas };
-        }
-
-        ctx.heartbeat({ stage: 'pushing' });
-        const push = await workspaceExec(entry, `git push -u origin ${entry.handle.branch} 2>&1`);
-        if (push.exitCode !== 0) {
-          const output = tail(push.stdout, 500);
-          // A push can fail transiently (network, remote hiccup) or permanently
-          // (the token cannot write here). Retrying the second kind burns three
-          // container round-trips to be told "403" three times, and buries the
-          // real cause — a credential scope problem — under retry noise.
-          const denied =
-            /403|not granted|permission denied|authentication failed|could not read Username/i.test(
-              output,
-            );
-          throw Object.assign(new Error(`git push failed: ${output}`), {
-            name: denied ? 'PushDeniedError' : 'PushError',
-          });
-        }
-
-        // A remote is not necessarily GitHub — it may be GitLab, CodeCommit, or
-        // a bare repo on disk. Only open a PR when `gh` can resolve it.
-        const remote = await workspaceExec(entry, 'gh repo view --json nameWithOwner 2>/dev/null');
-        if (remote.exitCode !== 0) {
-          console.log(`[publish] remote is not GitHub — branch ${entry.handle.branch} pushed, PR skipped`);
-          return { branch: entry.handle.branch, mode: 'local', commitShas };
-        }
-
-        ctx.heartbeat({ stage: 'opening-pr' });
-        const created = await workspaceExec(
-          entry,
-          `gh pr create --title ${shellQuote(input.title)} ` +
-            `--body ${shellQuote(input.body ?? 'Opened by a sandboxed agent via Temporal.')} ` +
-            `--head ${entry.handle.branch} 2>&1`,
-        );
-        if (created.exitCode !== 0) {
-          throw Object.assign(new Error(`gh pr create failed: ${tail(created.stdout, 500)}`), {
-            name: 'PullRequestError',
-          });
-        }
-
-        const prUrl = created.stdout.trim().split('\n').find((l) => l.startsWith('http'));
-        const prNumber = prUrl ? Number(prUrl.split('/').pop()) : undefined;
-
-        const payload: PublishResult = {
-          branch: entry.handle.branch,
-          mode: 'github',
-          prUrl,
-          prNumber: Number.isFinite(prNumber) ? prNumber : undefined,
-          commitShas,
-        };
-        assertPayloadSize(payload, 'publishBranch');
-        return payload;
-      } catch (error) {
-        toApplicationFailure(error, { workspaceId: input.workspaceId, branch: entry.handle.branch });
-      }
-    },
   };
 }
 

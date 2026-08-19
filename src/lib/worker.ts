@@ -2,15 +2,13 @@
  * Dual-worker bootstrap: the TypeScript stand-in for Go's Sessions API.
  *
  * One process, two Workers:
- *   - shared queue: workflows + provisionWorkspace (placement-free)
+ *   - shared queue: workflows + prepareRepo (placement-free)
  *   - unique queue: everything that touches a live worktree on this host
  *
  * Both share one activity object, so both see the same in-process registry.
  * That shared Map is the whole point — it is why the unique queue must exist.
  */
 import { NativeConnection, Worker } from '@temporalio/worker';
-import { docker } from '@ai-hero/sandcastle/sandboxes/docker';
-import { claudeCode, type AgentProvider, type SandboxProvider } from '@ai-hero/sandcastle';
 import path from 'node:path';
 import { uniqueTaskQueue } from '#lib/affinity';
 import { createActivities } from '#lib/activities';
@@ -34,7 +32,7 @@ import { reapOrphans } from '#lib/reaper';
  *            GracefulShutdownPeriodExpiredError and abandons cleanup, so it must
  *            sit above graceMs with room for teardown.
  *
- * A cancelled runAgent does not lose work: the commits are on
+ * A cancelled agent run does not lose work: the commits are on
  * `agent/<workflowId>` (invariant 1). It costs a re-clone, a fresh container,
  * and a restarted agent conversation — plus the 60s scheduleToStartTimeout the
  * workflow must wait out before it gives up on this worker's pinned queue.
@@ -54,7 +52,7 @@ export interface DrainPolicy {
  * evidence from each. Kept here rather than deleted so the policy decision
  * survives, and so the fix is a change to one function instead of a rediscovery.
  *
- * 600s is not an arbitrary round number — it is the bound sandcastle already
+ * 600s is not an arbitrary round number — it is the same bound the runtime
  * applies to agent idleness (`AgentIdleTimeoutError`). An agent still making
  * progress finishes inside it; one that has stopped making progress was going
  * to fail at the same mark anyway. Force sits above grace with room for
@@ -71,7 +69,7 @@ export function drainPolicy(): DrainPolicy {
   return { graceMs: 600_000, forceMs: 660_000 };
 }
 
-export interface SandcastleWorkerOptions {
+export interface AgentWorkerOptions {
   connection: NativeConnection;
   namespace: string;
   sharedTaskQueue: string;
@@ -79,24 +77,20 @@ export interface SandcastleWorkerOptions {
   workflowsPath: string;
   /** Overrides {@link drainPolicy} — tests use this to drain instantly. */
   drain?: DrainPolicy;
-  /** Defaults to docker() with the image from SANDCASTLE_IMAGE. */
-  sandbox?: SandboxProvider;
-  /** Defaults to claudeCode() with the model from AGENT_MODEL. Legacy path only. */
-  agent?: AgentProvider;
   /** Defaults to kiro() configured from AGENT_* env. What B4 invokes. */
   agentRunner?: AgentRunner;
   repoRoot?: string;
   logRoot?: string;
 }
 
-export interface SandcastleWorkers {
+export interface AgentWorkers {
   run(): Promise<void>;
   uniqueTaskQueue: string;
 }
 
 export async function createAgentWorkers(
-  options: SandcastleWorkerOptions,
-): Promise<SandcastleWorkers> {
+  options: AgentWorkerOptions,
+): Promise<AgentWorkers> {
   const uniqueQueue = uniqueTaskQueue();
   const logRoot = path.resolve(options.logRoot ?? process.env.AGENT_LOG_ROOT ?? './logs');
 
@@ -121,35 +115,14 @@ export async function createAgentWorkers(
         // do. Better to fail the run and say so.
         requireMcpStartup: true,
       }),
-    agent:
-      options.agent ??
-      claudeCode(process.env.AGENT_MODEL ?? 'claude-sonnet-4-6', {
-        // The agent runs inside a container with no reviewer at the keyboard,
-        // on a throwaway branch. Prompting for permission would just stall
-        // until the idle timeout fires.
-        permissionMode: 'bypassPermissions',
-      }),
-    sandbox:
-      options.sandbox ??
-      docker({
-        imageName: process.env.SANDCASTLE_IMAGE ?? 'sdlc-agent:latest',
-        // Secrets reach the agent here and ONLY here. They are never written
-        // into prompts and never returned from activities, so they cannot
-        // reach a Temporal payload.
-        env: {
-          ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? '',
-          GH_TOKEN: process.env.GH_TOKEN ?? '',
-        },
-      }),
     repoRoot: path.resolve(options.repoRoot ?? process.env.WORKTREE_ROOT ?? './worktrees'),
     logRoot,
 
-    // First-party runtime (migration phase 1). Same secrets boundary as the
-    // docker() provider above: these reach the container's environment and
-    // nowhere else — never a prompt, never an activity result, never a payload.
+    // Secrets reach the agent HERE and only here: they land in the container's
+    // environment, never in a prompt, never in an activity result, and so never
+    // in a Temporal payload (invariant 3).
     image: process.env.AGENT_IMAGE ?? process.env.SANDCASTLE_IMAGE ?? 'sdlc-agent:latest',
     containerEnv: {
-      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
       KIRO_API_KEY: process.env.KIRO_API_KEY,
       GH_TOKEN: process.env.GH_TOKEN,
     },
@@ -251,3 +224,7 @@ export async function createAgentWorkers(
  * not break on upgrade; removed at phase 4 with the Sandcastle dependency.
  */
 export const createSandcastleWorkers = createAgentWorkers;
+
+/** Previous names, kept for one release alongside createSandcastleWorkers. */
+export type SandcastleWorkerOptions = AgentWorkerOptions;
+export type SandcastleWorkers = AgentWorkers;
