@@ -92,6 +92,12 @@ export interface CreateWorktreeResult {
   worktreePath: string;
   branch: string;
   baseRef: string;
+  /**
+   * True when an existing worktree for this branch was REUSED rather than cut
+   * fresh — the recovery path after worker loss. Recorded because "did this run
+   * inherit someone else's working directory?" is not answerable afterwards.
+   */
+  adopted?: boolean;
 }
 
 /** A4 — create + start the container. */

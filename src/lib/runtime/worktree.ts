@@ -30,6 +30,8 @@ export interface WorktreeInfo {
   worktreePath: string;
   branch: string;
   baseRef: string;
+  /** True when an existing worktree for this branch was reused (recovery path). */
+  adopted?: boolean;
 }
 
 const GIT_TIMEOUT_MS = 300_000;
@@ -72,10 +74,36 @@ export async function createWorktree(options: CreateWorktreeOptions): Promise<Wo
   const baseRef = options.baseRef ?? (await detectBaseRef(options.repoPath));
   const worktreePath = path.join(options.worktreeRoot, options.workspaceId);
 
+  // ADOPT an existing worktree for this branch rather than failing.
+  //
+  // Recovery after worker loss re-provisions the SAME branch, and the worker
+  // that died usually left its worktree on this host — teardown never ran,
+  // because the queue it was addressed to no longer had a poller. git then
+  // refuses outright:
+  //
+  //   fatal: 'agent/issue-4' is already used by worktree at '/…/<old-id>'
+  //
+  // which turned a recoverable worker loss into a failed workflow. Measured in
+  // the phase 4 gate (docs/phase0-findings.md P4-a).
+  //
+  // Adopting is preferred over pruning-and-recreating because the orphan may
+  // hold uncommitted work — the same work D2's preserve rule exists to protect.
+  // The commits are on the branch either way (invariant 1); what adoption saves
+  // is whatever had not been committed yet.
+  const adoptable = await findWorktreeForBranch(options.repoPath, options.branch);
+  if (adoptable) {
+    if (await exists(adoptable)) {
+      return { worktreePath: adoptable, branch: options.branch, baseRef, adopted: true };
+    }
+    // git still lists it but the directory is gone — a half-deleted orphan.
+    // Prune the metadata so the `worktree add` below can proceed.
+    await pruneWorktrees(options.repoPath);
+  }
+
   if (await exists(worktreePath)) {
     throw new WorktreeError(
-      `Worktree path ${worktreePath} already exists. A previous run left it behind; ` +
-        `remove it or use a fresh workspace id.`,
+      `Worktree path ${worktreePath} already exists but does not hold ${options.branch}. ` +
+        `A previous run left it behind; remove it or use a fresh workspace id.`,
     );
   }
 
@@ -85,7 +113,32 @@ export async function createWorktree(options: CreateWorktreeOptions): Promise<Wo
     : ['worktree', 'add', '-b', options.branch, worktreePath, baseRef];
 
   await git(options.repoPath, args);
-  return { worktreePath, branch: options.branch, baseRef };
+  return { worktreePath, branch: options.branch, baseRef, adopted: false };
+}
+
+/**
+ * The worktree currently holding `branch` on this host, if any.
+ *
+ * Parses the porcelain form rather than the human one: the human output aligns
+ * columns and truncates, which is fine to read and wrong to parse.
+ */
+export async function findWorktreeForBranch(
+  repoPath: string,
+  branch: string,
+): Promise<string | undefined> {
+  const listed = await execStream('git', ['-C', repoPath, 'worktree', 'list', '--porcelain'], {
+    idleTimeoutMs: 60_000,
+    tailBytes: 256 * 1024,
+  });
+  if (listed.exitCode !== 0) return undefined;
+
+  let current: string | undefined;
+  for (const raw of listed.tail.split('\n')) {
+    const line = raw.trim();
+    if (line.startsWith('worktree ')) current = line.slice('worktree '.length);
+    else if (line === `branch refs/heads/${branch}` && current) return current;
+  }
+  return undefined;
 }
 
 async function refExists(repoPath: string, ref: string): Promise<boolean> {

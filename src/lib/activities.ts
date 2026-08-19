@@ -211,11 +211,19 @@ export function createActivities(deps: ActivityDeps) {
           // until A4/A5, and the idle sweeper must not collect it meanwhile.
           registry.register(handle);
 
+          if (info.adopted) {
+            console.warn(
+              `[createWorktree] adopted the existing worktree at ${info.worktreePath} for ` +
+                `${info.branch} — a previous worker left it behind and its uncommitted work is kept.`,
+            );
+          }
+
           const payload: CreateWorktreeResult = {
             workspaceId,
             worktreePath: info.worktreePath,
             branch: info.branch,
             baseRef: info.baseRef,
+            adopted: info.adopted,
           };
           assertPayloadSize(payload, 'createWorktree');
           return payload;
