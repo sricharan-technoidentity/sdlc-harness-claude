@@ -65,6 +65,8 @@ interface MockOptions {
   /** Branch state at publish time, when it differs from what was approved. */
   publishCommitShas?: string[];
   onPublish?: () => void;
+  /** The arguments B1 was asked to render with, per iteration. */
+  onRenderPrompt?: (args: Record<string, unknown> | undefined) => void;
 }
 
 function mockActivities(options: MockOptions = {}): Activities {
@@ -123,7 +125,8 @@ function mockActivities(options: MockOptions = {}): Activities {
       return { exitCode, tail: exitCode === 0 ? 'ok' : 'AssertionError: expected 5', logPath: '/tmp/x.log' };
     },
     // B1 + B4. runIteration composes them workflow-side.
-    async renderPrompt(input: { iteration: number }) {
+    async renderPrompt(input: { iteration: number; promptArgs?: Record<string, unknown> }) {
+      options.onRenderPrompt?.(input.promptArgs);
       return {
         promptPath: `/home/agent/workspace/.sdlc/prompt-${input.iteration}.md`,
         promptBytes: 512,
@@ -214,6 +217,33 @@ describe('issueToPr', () => {
     expect(result.attempts).toBe(1);
     expect(result.publish.mode).toBe('local');
     expect(published).toBe(true);
+  }, 60_000);
+
+  /**
+   * Both shipped prompts open with "you are working on branch
+   * `{{SOURCE_BRANCH}}`", and nothing ever supplied it. `substitute` leaves an
+   * unmatched placeholder standing, so every agent run read the literal text —
+   * silently, because the worktree is already checked out on the branch. The
+   * core supplies it now, which is why this asserts on the core's argument
+   * rather than on either pipeline.
+   */
+  it('tells the agent which branch it is on', async () => {
+    const rendered: (Record<string, unknown> | undefined)[] = [];
+    const activities = mockActivities({ onRenderPrompt: (args) => rendered.push(args) });
+
+    const workflowId = `branch-${Date.now()}`;
+    await withWorker(activities, async () => {
+      const handle = await env.client.workflow.start('issueToPr', {
+        args: [baseInput],
+        taskQueue: TASK_QUEUE,
+        workflowId,
+      });
+      await handle.signal(approveSignal, { approved: true });
+      return handle.result();
+    });
+
+    expect(rendered).toHaveLength(1);
+    expect(rendered[0]?.SOURCE_BRANCH).toBe(`agent/issue-1-${workflowId}`);
   }, 60_000);
 
   it('feeds the failure back and retries, succeeding on the second attempt', async () => {

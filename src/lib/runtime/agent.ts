@@ -12,6 +12,7 @@
  * goes to `logPath` on the worker's disk and never into a return value
  * (invariant 3).
  */
+import type { IterationUsage } from '#lib/types';
 
 /** Raised when the agent has no usable credentials. Never retried. */
 export class AgentAuthError extends Error {
@@ -56,6 +57,8 @@ export interface AgentResult {
   completionSignal?: string;
   logPath: string;
   linesSeen: number;
+  /** What the run reported spending. Absent when the agent reported nothing. */
+  usage?: IterationUsage;
 }
 
 export interface AgentRunner {

@@ -19,7 +19,7 @@ import {
   workflowInfo,
 } from '@temporalio/workflow';
 import { sharedActivities, withWorkspace } from '#lib/workflow';
-import type { PublishResult } from '#lib/types';
+import { addUsage, type IterationUsage, type PublishResult } from '#lib/types';
 import type { ImplementReport } from '#lib/schemas';
 
 // Temporal registers every workflow exported from this entry point, so the
@@ -102,6 +102,15 @@ export interface IssueToPrResult {
    */
   reports: ImplementReport[];
   publish: PublishResult;
+  /**
+   * What the whole run cost, summed across every attempt.
+   *
+   * Absent when no attempt reported usage, which is not the same as free —
+   * see `IterationUsage`. Summed across attempts rather than reported per
+   * attempt because the question this answers is "what did this ticket cost",
+   * and a run that needed three tries cost all three.
+   */
+  usage?: IterationUsage;
 }
 
 export type Stage =
@@ -167,6 +176,7 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
     // The branch state the reviewer is shown. Carried across the gate so
     // publish can refuse if recovery rebuilt the branch after approval.
     let approvedCommitShas: string[] | undefined;
+    let usage: IterationUsage | undefined;
     const reports: ImplementReport[] = [];
     let attempt = 0;
 
@@ -197,6 +207,7 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
 
       priorSession = run.sessionId;
       approvedCommitShas = run.commitShas;
+      if (run.usage) usage = addUsage(usage, run.usage);
       const report = run.output as ImplementReport | undefined;
       if (report) reports.push(report);
       status.report = report;
@@ -257,7 +268,7 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
     });
 
     enterStage('done');
-    return { branch: ws.branch, attempts: attempt, reports, publish };
+    return { branch: ws.branch, attempts: attempt, reports, publish, usage };
   });
 }
 

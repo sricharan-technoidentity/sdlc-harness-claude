@@ -92,7 +92,11 @@ export interface PinnedWorkspace {
   taskQueue: string;
   /** One pass of the loop: B1 -> B2 -> (B3)? -> B4 -> B5 -> B6? -> B7. */
   runIteration(input: RunIterationInput): Promise<IterationResult>;
-  exec(command: string): Promise<ExecResult>;
+  /**
+   * A string runs through `sh -c`; an array runs as argv with no shell. The
+   * array is the form to use whenever a value is interpolated — see `ExecInput`.
+   */
+  exec(command: string | string[]): Promise<ExecResult>;
   /**
    * `expectCommitShas` is the branch state a reviewer approved. Supply it from
    * any pipeline with an approval gate; publish refuses if the branch has moved.
@@ -219,7 +223,13 @@ async function runBody<T>(
       const prompt = await pinned.renderPrompt({
         workspaceId: handle.workspaceId,
         promptFile: input.promptFile,
-        promptArgs: input.promptArgs,
+        // SOURCE_BRANCH is supplied by the core rather than by each pipeline.
+        // Every prompt wants to tell the agent which branch it is on, the core
+        // is the thing that knows, and a pipeline that forgets to pass it gets
+        // no error: `substitute` leaves an unmatched placeholder standing, so
+        // the agent reads the literal text `{{SOURCE_BRANCH}}`. That was true
+        // of both shipped pipelines. A caller may still override it.
+        promptArgs: { SOURCE_BRANCH: handle.branch, ...input.promptArgs },
         iteration: input.iteration,
       });
 
@@ -301,6 +311,7 @@ async function runBody<T>(
         output,
         commitShas: commits.commitShas,
         baseRef: commits.baseRef,
+        usage: run.usage,
       };
     },
 

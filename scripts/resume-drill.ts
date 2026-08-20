@@ -147,7 +147,7 @@ try {
           iteration: 2,
         }),
       // Exactly how a retry receives it: through heartbeat details, not an argument.
-      { sessionId: captured.sessionId, iteration: 1, commitCount: 0, updatedAt: Date.now() },
+      { sessionId: captured.sessionId, iteration: 1, updatedAt: Date.now() },
       2, // attempt 2 — the retry path
     );
 

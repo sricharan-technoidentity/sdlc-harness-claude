@@ -15,7 +15,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execChecked } from '#lib/runtime/exec';
-import { createWorktree, findWorktreeForBranch } from '#lib/runtime/worktree';
+import { assertRefName, createWorktree, findWorktreeForBranch } from '#lib/runtime/worktree';
 
 let root: string;
 let repoPath: string;
@@ -78,5 +78,54 @@ describe('createWorktree adoption', () => {
     // 'agent/adopt' must not be reported as the holder of 'agent/adopt-me'.
     expect(await findWorktreeForBranch(repoPath, 'agent/adopt')).toContain('ws-pfx');
     expect(await findWorktreeForBranch(repoPath, 'agent/adopt-me')).toContain('ws-first');
+  }, 60_000);
+});
+
+/**
+ * Ref-name validation is the control that closes option injection on
+ * `git worktree add`.
+ *
+ * The branch derives from a caller-supplied workflow id and lands in git argv,
+ * so a name beginning with `-` would be read as an option — no shell required.
+ * The obvious alternative fix is a `--` separator, which this codebase does NOT
+ * use: `git worktree add` accepts one on modern git but the runtime's own
+ * `podman exec` path already proves that "every CLI tolerates `--`" is false,
+ * and the worker's git version is not something this repo pins. Rejecting the
+ * name at the boundary works on every version and produces a better error.
+ *
+ * The control existed and was untested, which is the same risk as not having
+ * it: nothing would have failed if it were deleted.
+ */
+describe('assertRefName', () => {
+  it('rejects a name git would read as an option', () => {
+    expect(() => assertRefName('--upload-pack=touch /tmp/pwned')).toThrow(/not a safe git ref/);
+    expect(() => assertRefName('-b')).toThrow(/not a safe git ref/);
+  });
+
+  it('rejects the shapes git itself refuses', () => {
+    expect(() => assertRefName('agent/a..b')).toThrow(/not a safe git ref/);
+    expect(() => assertRefName('agent/a@{0}')).toThrow(/not a safe git ref/);
+    expect(() => assertRefName('agent/trailing/')).toThrow(/not a safe git ref/);
+    expect(() => assertRefName('agent/x.lock')).toThrow(/not a safe git ref/);
+  });
+
+  it('names the argument that was wrong', () => {
+    expect(() => assertRefName('-x', 'baseRef')).toThrow(/baseRef name/);
+  });
+
+  it('accepts the names this system actually generates', () => {
+    expect(() => assertRefName('agent/issue-4-issueToPr-1787120917500')).not.toThrow();
+    expect(() => assertRefName('main', 'baseRef')).not.toThrow();
+  });
+
+  it('refuses a dangerous branch before git is invoked at all', async () => {
+    await expect(
+      createWorktree({
+        repoPath,
+        worktreeRoot,
+        workspaceId: 'ws-evil',
+        branch: '--force',
+      }),
+    ).rejects.toThrow(/not a safe git ref/);
   }, 60_000);
 });

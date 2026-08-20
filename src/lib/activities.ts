@@ -406,7 +406,6 @@ export function createActivities(deps: ActivityDeps) {
       const checkpoint: AgentCheckpoint = {
         sessionId: input.sessionId ?? previous?.sessionId,
         iteration: input.iteration ?? previous?.iteration ?? 0,
-        commitCount: previous?.commitCount ?? 0,
         updatedAt: Date.now(),
         linesSeen: 0,
       };
@@ -470,6 +469,7 @@ export function createActivities(deps: ActivityDeps) {
               sessionId: result.sessionId,
               logPath: result.logPath,
               linesSeen: result.linesSeen,
+              usage: result.usage,
             };
             assertPayloadSize(payload, 'invokeAgent');
             return payload;

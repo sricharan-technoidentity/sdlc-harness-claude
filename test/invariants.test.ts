@@ -154,7 +154,6 @@ describe('heartbeat checkpointing (seam 3)', () => {
     const checkpoint: AgentCheckpoint = {
       sessionId: 'sess-abc',
       iteration: 2,
-      commitCount: 3,
       updatedAt: Date.now(),
     };
 

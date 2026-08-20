@@ -1,10 +1,12 @@
 /**
  * Types shared across the workflow/activity boundary.
  *
- * This module is imported by workflow code, so it must contain ONLY types and
- * plain constants — no imports of sandcastle, no Node built-ins, nothing with
- * a side effect. Temporal's workflow bundler runs in a deterministic V8 isolate
- * where none of those exist. (Invariant 2.)
+ * This module is imported by workflow code, so it must contain ONLY types,
+ * plain constants, and PURE functions over them — no Node built-ins, no
+ * imports with a side effect, nothing non-deterministic. Temporal's workflow
+ * bundler runs in a deterministic V8 isolate where none of those exist.
+ * (Invariant 2, and `npm run check:bundle` proves this file stays safe to
+ * bundle rather than trusting the rule.)
  *
  * `SchemaName` is imported as a TYPE only: it erases at compile time, so the
  * Zod module it comes from never enters the workflow bundle.
@@ -29,7 +31,17 @@ export interface ProvisionWorkspaceInput {
 
 export interface ExecInput {
   workspaceId: string;
-  command: string;
+  /**
+   * A string runs through `sh -c`; an array runs as argv with no shell.
+   *
+   * Use the array whenever a value is interpolated. Scanner- and tracker-
+   * supplied data is attacker-adjacent, and the container it would run in holds
+   * `GH_TOKEN` and an agent invoked with `--trust-all-tools`. A shell pipeline
+   * that still needs untrusted data takes it as a positional parameter —
+   * `['sh', '-c', 'grep "$1" package.json', 'sh', name]` — so the shell never
+   * re-parses it.
+   */
+  command: string | string[];
 }
 
 export interface ExecResult {
@@ -77,6 +89,12 @@ export interface PrepareRepoResult {
   repoPath: string;
   /** The winning worker's pinned queue. Everything downstream is addressed here. */
   taskQueue: string;
+  /**
+   * The repo's default branch at clone time. No workflow reads it, and that is
+   * deliberate: it is provenance, recorded in event history so that "what was
+   * this branch cut from" is answerable months later without the repo in hand.
+   * Kept rather than deleted for that reason — not because something uses it.
+   */
   defaultBranch: string;
 }
 
@@ -168,12 +186,59 @@ export interface InvokeAgentInput {
   iteration?: number;
 }
 
+/**
+ * What one agent invocation consumed.
+ *
+ * Four counters, reference-shaped and invariant-3 safe: they are the smallest
+ * thing that answers "what did this run cost", which is the first question an
+ * enterprise reviewer asks and the one this system could not answer at all.
+ * `maxAttempts` bounds attempts, not spend.
+ *
+ * The cache fields are separate rather than folded into `inputTokens` because
+ * they are priced differently — a cache read is a fraction of a fresh input
+ * token, so summing them would misreport cost by an order of magnitude on a
+ * resumed conversation, which is the normal case here.
+ */
+export interface IterationUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheCreationInputTokens: number;
+  cacheReadInputTokens: number;
+}
+
+/**
+ * Running total across attempts or messages.
+ *
+ * Lives here, next to the type, because BOTH sides need it: the agent adapter
+ * sums per-message usage inside one invocation, and the pipeline sums per
+ * attempt across a whole run. Pure arithmetic with no imports, so it is safe in
+ * the workflow isolate — the one place a second copy of this would have had to
+ * live otherwise.
+ *
+ * Summed, never replaced: taking the latest report would price a three-attempt
+ * run at the cost of its last attempt.
+ */
+export function addUsage(total: IterationUsage | undefined, next: IterationUsage): IterationUsage {
+  if (!total) return next;
+  return {
+    inputTokens: total.inputTokens + next.inputTokens,
+    outputTokens: total.outputTokens + next.outputTokens,
+    cacheCreationInputTokens: total.cacheCreationInputTokens + next.cacheCreationInputTokens,
+    cacheReadInputTokens: total.cacheReadInputTokens + next.cacheReadInputTokens,
+  };
+}
+
 export interface InvokeAgentResult {
   exitCode: number;
   completionSignal?: string;
   sessionId?: string;
   logPath: string;
   linesSeen: number;
+  /**
+   * Absent when the agent reported nothing usable — never zeroes. Zero is a
+   * measurement ("this cost nothing"); absent is the truth ("nobody said").
+   */
+  usage?: IterationUsage;
 }
 
 /**
@@ -301,6 +366,8 @@ export interface IterationResult {
   /** From B7. */
   commitShas?: string[];
   baseRef?: string;
+  /** What B4 reported spending. Absent when the agent said nothing usable. */
+  usage?: IterationUsage;
   /** What B2 decided. Lets a pipeline see that continuity was lost, not guess. */
   resumeSource?: 'input' | 'heartbeat' | 'none';
 }
@@ -309,7 +376,6 @@ export interface IterationResult {
 export interface AgentCheckpoint {
   sessionId?: string;
   iteration: number;
-  commitCount: number;
   updatedAt: number;
   /** Lines seen so far — lets a retry report how far the dead attempt got. */
   linesSeen?: number;

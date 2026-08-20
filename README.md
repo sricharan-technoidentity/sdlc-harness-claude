@@ -16,7 +16,7 @@ gap, and each exposes exactly the seams needed to connect them. This repo is tha
 | `src/example/` | Two pipelines built on the core — `issueToPr` and CVE fleet remediation — plus the CLI clients (`worker`, `start`, `approve`). |
 | `prompts/` | The agent prompts, including the report schema and "treat as published" prose rules. |
 | `docker/` | The agent sandbox image (`Containerfile.agent`). |
-| `test/` | 86 tests; no container engine or Cloud credentials needed. |
+| `test/` | 125 tests; no container engine or Cloud credentials needed. |
 | `scripts/` | Drills (`drill:agent`, `drill:resume`), the event-history audit, the bundle check. |
 | `docs/` | Deployment guide, security review, AWS verification (4 gates, 5 findings), migration record and phase findings. |
 
@@ -84,12 +84,14 @@ never source code. See invariant 3.
 `src/lib/` is the reusable core and knows nothing about issues or PRs. `src/example/` holds two
 pipelines built on it. **To build a different pipeline, replace `example/` and leave `lib/` alone.**
 
-Four properties the runtime must preserve, all verified live. They used to be seams between two
-libraries; owning the runtime turned them into behaviour enforced in code we can change:
+Four properties the runtime must preserve. They used to be seams between two libraries; owning
+the runtime turned them into behaviour enforced in code we can change. Three are verified live;
+cancellation is verified at the mechanism, not yet end to end — see
+[Proven properties](#proven-properties) rather than reading this table as a clean sweep:
 
 | Property | Runtime side | Temporal side | Verified by |
 |---|---|---|---|
-| Cancellation | `run({ signal })` | `Context.current().cancellationSignal` | cancellation drill — container reaped in ~6s |
+| Cancellation | `run({ signal })` | `Context.current().cancellationSignal` | process-tree kill, container survives — [exec-abort-scope.txt](docs/verification/exec-abort-scope.txt) |
 | Liveness | `onAgentStreamEvent` | `heartbeat()` per token | `drill:agent` — 35 heartbeats in one run |
 | Resume | `run({ resumeSession })` | `info.heartbeatDetails` | `drill:resume` — agent recalls a secret across runs |
 | Typed results | tagged block + schema | activity return value | report extracted and schema-validated |
@@ -117,10 +119,10 @@ Not claims — measurements, and only ones taken on the CURRENT runtime: rootles
 
 ### Measured and NOT good news
 
-| Finding | Measurement |
-|---|---|
+| Finding | Measurement | Evidence |
+|---|---|---|
 | **Recovery after worker loss takes ~6m12s**, not the ~3m45s claimed on the old stack | ~3m06s to declare the in-flight activity lost, then 3 × ~61s as each split teardown step independently times out — a new cost from the §6.4 teardown split | [recovery-p5.txt](docs/verification/recovery-p5.txt) |
-| **"Host terminated mid-run → the PR still lands" no longer holds.** Recovery re-provisions correctly, then the run dies | a silent exec exceeding `heartbeatTimeout` gets cancelled, and the cancel path kills the whole CONTAINER rather than the exec'd process; every later activity fails with `container state improper` | [recovery-p5.txt](docs/verification/recovery-p5.txt) |
+| **"Host terminated mid-run → the PR still lands": the CAUSE is fixed, the PROPERTY is not re-measured** | The cancel path killed the whole container, so every later activity failed with `container state improper`. It now kills the exec'd process tree and leaves the container running, measured against real Podman. What has not been repeated is the end-to-end drill that failed, so this is a fixed mechanism and an open property, not a restored claim | [exec-abort-scope.txt](docs/verification/exec-abort-scope.txt), [recovery-p5.txt](docs/verification/recovery-p5.txt) |
 
 ### Claims removed at the phase 5 refresh
 
@@ -153,7 +155,7 @@ cp .env.example .env          # then fill in the values
 npm run image:build           # agent sandbox image (~2 min first time)
 npm run check:connection      # gate A: both Temporal connection paths
 npm run check:bundle          # gate B: #lib/* resolves through webpack, offline
-npm test                      # 86 tests, no container engine or Cloud needed
+npm test                      # 125 tests, no container engine or Cloud needed
 npm run drill:agent -- <repo> # full agent path against real Podman, no Cloud
 npm run audit -- <id>         # prove no source/secrets reached event history
 
@@ -419,7 +421,7 @@ The full security review — payload surfaces, approver identity, prompt injecti
 
 ## Testing
 
-`npm test` — 86 tests, no container engine and no Cloud credentials required.
+`npm test` — 125 tests, no container engine and no Cloud credentials required.
 
 | File | Covers |
 |---|---|
@@ -427,7 +429,10 @@ The full security review — payload surfaces, approver identity, prompt injecti
 | `test/invariants.test.ts` | Payload guards, error classification, heartbeat checkpoint round-trip |
 | `test/output.test.ts` | Tag extraction, fence unwrapping, last-block-wins, error shapes |
 | `test/repo.test.ts` | Credential guard on inputs; the clone-vs-fetch cache path (regression for finding F2) |
-| `test/fanout.test.ts` | Bounded-concurrency fan-out for the fleet pipeline |
+| `test/fanout.test.ts` | Bounded-concurrency fan-out for the fleet pipeline; the advisory pre-check's injection surface |
+| `test/runtime.test.ts` | Tail bounding, idle watchdog, mount guards, process-scoped abort, SELinux relabelling, usage accounting |
+| `test/worktree.test.ts` | Worktree adoption on recovery, and ref-name validation (option injection) |
+| `test/connection.test.ts` | Local-vs-cloud profile selection from the address alone |
 
 One mock trap worth knowing: `provisionWorkspace` must return the queue the test Worker polls, or
 pinned activities go nowhere and the test hangs. That is affinity behaving correctly.

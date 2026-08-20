@@ -32,6 +32,7 @@ import {
   type AgentResult,
   type AgentRunner,
 } from '#lib/runtime/agent';
+import { addUsage, type IterationUsage } from '#lib/types';
 
 const BIN = 'kiro-cli';
 
@@ -151,12 +152,14 @@ class KiroRunner implements AgentRunner {
     let sessionId = invocation.sessionId;
     let completionSignal: string | undefined;
     let linesSeen = 0;
+    let usage: IterationUsage | undefined;
 
-    // The grace window ends the STREAM, not the container. It is wired as the
-    // soft signal: firing it resolves the exec as a completed run and leaves
-    // the container alone. Routing it through the hard `signal` instead would
-    // reject the run AND SIGKILL the container — turning an agent that said
-    // COMPLETE into a lost sandbox whose retry then fails on the dead container.
+    // The grace window ends the STREAM, not the work. It is wired as the soft
+    // signal: firing it resolves the exec as a completed run and leaves both
+    // the process and the container alone. Routing it through the hard `signal`
+    // instead would kill the agent's process tree and REJECT the run — turning
+    // an agent that already said COMPLETE into a failed attempt that then gets
+    // retried from the top.
     const graceController = new AbortController();
     let graceTimer: NodeJS.Timeout | undefined;
     const armGrace = () => {
@@ -186,6 +189,12 @@ class KiroRunner implements AgentRunner {
               invocation.onEvent?.({ type: 'session', sessionId: found });
             }
           }
+
+          // Cost accounting. Scanned off the stream rather than the session
+          // store so a run that dies before capture still reports what it
+          // spent — the expensive failure is exactly the one worth costing.
+          const reported = parseUsage(content);
+          if (reported) usage = addUsage(usage, reported);
 
           // Item 14: the token may share a line with other text, so scan for it
           // rather than comparing the whole line.
@@ -237,6 +246,7 @@ class KiroRunner implements AgentRunner {
       completionSignal,
       logPath: invocation.logPath,
       linesSeen,
+      usage,
     };
   }
 }
@@ -249,6 +259,45 @@ class KiroRunner implements AgentRunner {
  * undefined is safe: a missing session id costs conversation continuity on the
  * next attempt, never work, because the commits are on the branch (invariant 1).
  */
+/**
+ * Token usage reported on one line, if that line reports any.
+ *
+ * Tolerant by necessity and by design, the same way `parseSessionId` is: the
+ * real CLI's output shape is unverified (§4.2 item 5 is open), so this accepts
+ * the shapes a Claude-backed CLI plausibly emits — snake_case as the Anthropic
+ * and Bedrock APIs report it, camelCase as a JS wrapper would — and returns
+ * undefined for everything else.
+ *
+ * Undefined rather than zeroes is the important half. A run whose usage was
+ * never reported must not be indistinguishable from a run that genuinely cost
+ * nothing, because the difference is "we cannot bill this" versus "this was
+ * free". Zeroes here would quietly become a cost report that reads as accurate.
+ *
+ * When authenticated fixtures exist, this is the function to test against them.
+ */
+export function parseUsage(text: string): IterationUsage | undefined {
+  const read = (...names: string[]): number | undefined => {
+    for (const name of names) {
+      const match = new RegExp(`"?\\b${name}\\b"?\\s*[:=]\\s*(\\d+)`, 'i').exec(text);
+      if (match?.[1]) return Number(match[1]);
+    }
+    return undefined;
+  };
+
+  const inputTokens = read('input_tokens', 'inputTokens');
+  const outputTokens = read('output_tokens', 'outputTokens');
+  // Neither half present means this line is not a usage report at all.
+  if (inputTokens === undefined && outputTokens === undefined) return undefined;
+
+  return {
+    inputTokens: inputTokens ?? 0,
+    outputTokens: outputTokens ?? 0,
+    cacheCreationInputTokens:
+      read('cache_creation_input_tokens', 'cacheCreationInputTokens') ?? 0,
+    cacheReadInputTokens: read('cache_read_input_tokens', 'cacheReadInputTokens') ?? 0,
+  };
+}
+
 export function parseSessionId(text: string): string | undefined {
   const patterns = [
     /"session_?id"\s*:\s*"([0-9a-zA-Z-]{8,})"/i,

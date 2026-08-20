@@ -39,6 +39,8 @@ interface FleetMockOptions {
   /** Repos whose test suite never goes green. */
   brokenTests?: string[];
   requiredCodeChanges?: boolean;
+  /** Every command the pipeline asked to run, in the form it asked for. */
+  onExec?: (command: string | string[]) => void;
 }
 
 function mockActivities(options: FleetMockOptions): Activities {
@@ -84,9 +86,12 @@ function mockActivities(options: FleetMockOptions): Activities {
     async unregisterWorkspace() {},
     async execInSandbox(input: ExecInput) {
       const repo = workspaceRepo.get(input.workspaceId) ?? '';
+      options.onExec?.(input.command);
+      // The pre-check is argv now, the test command is still a shell string.
+      const command = Array.isArray(input.command) ? input.command.join(' ') : input.command;
 
       // The advisory pre-check: grep the manifests.
-      if (input.command.includes('grep')) {
+      if (command.includes('grep')) {
         const affected = options.affected.includes(repo);
         return {
           exitCode: affected ? 0 : 1,
@@ -277,5 +282,48 @@ describe('remediateFleet', () => {
 
     expect(result.summary.total).toBe(0);
     expect(result.patched).toEqual([]);
+  }, 120_000);
+});
+
+/**
+ * The pre-check runs scanner-supplied data inside a container that holds
+ * GH_TOKEN and an agent invoked with `--trust-all-tools`.
+ *
+ * It used to interpolate the package name into a single-quoted shell string, so
+ * a name containing `'` closed the quote and everything after it ran. Verified
+ * exploitable before the fix, not merely suspected. The name is a positional
+ * parameter now: the shell expands `$1` after it has finished parsing, so the
+ * value can never become script.
+ */
+describe('advisory pre-check injection surface', () => {
+  const hostile = {
+    ...advisory,
+    package: `lodash'; touch /tmp/pwned; echo '`,
+  };
+
+  it('passes the package name as data, never as script', async () => {
+    const commands: (string | string[])[] = [];
+    const activities = mockActivities({ affected: [A], onExec: (c) => commands.push(c) });
+
+    await withWorker(activities, () =>
+      env.client.workflow.execute('remediateFleet', {
+        args: [{ repos: [A], advisory: hostile, autoApproveManifestOnly: true }],
+        taskQueue: TASK_QUEUE,
+        workflowId: `fleet-inject-${Date.now()}`,
+      }),
+    );
+
+    const precheck = commands.find(
+      (c) => Array.isArray(c) && c.some((part) => part.includes('grep')),
+    );
+    expect(Array.isArray(precheck)).toBe(true);
+    const argv = precheck as string[];
+
+    // The hostile value is its own argv element, whole and unquoted...
+    expect(argv.at(-1)).toBe(hostile.package);
+    // ...and the script the shell parses does not contain it at all.
+    const script = argv.find((part) => part.includes('grep'))!;
+    expect(script).not.toContain('touch /tmp/pwned');
+    expect(script).toContain('$1');
   }, 120_000);
 });

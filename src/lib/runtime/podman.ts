@@ -17,6 +17,7 @@
  * before anything executes, so a start that hangs is still attributable and
  * still reapable.
  */
+import { randomUUID } from 'node:crypto';
 import { execChecked, execStream, type ExecOptions, type ExecOutcome } from '#lib/runtime/exec';
 
 /** Where the worktree is mounted inside every agent container. */
@@ -36,6 +37,32 @@ export const CONTAINER_HOME = '/home/agent';
 /** Bounded wait for a created container to report running. */
 const START_TIMEOUT_MS = 60_000;
 const START_POLL_MS = 500;
+
+/** Where an exec drops its pid so a later abort can find the process tree. */
+const EXEC_PID_DIR = '/tmp';
+
+/**
+ * Record the pid, then BECOME the command.
+ *
+ * `exec "$@"` replaces the shell image in place, so the pid written a moment
+ * earlier is the pid of the real command — no bookkeeping, no race, nothing to
+ * clean up. The redirection is allowed to fail: a container with an unwritable
+ * /tmp should still run its command, and the only thing lost is kill precision
+ * (abort falls back to stopping the container).
+ */
+const PID_WRAPPER = 'echo $$ > "$1" 2>/dev/null; shift; exec "$@"';
+
+/**
+ * Kill the recorded process GROUP, then the bare pid if the group is gone.
+ *
+ * Exits 0 whenever the kill could be attempted, INCLUDING when there was
+ * nothing to kill: an abort that arrives before the command started has
+ * succeeded by definition. A non-zero exit means the shell never ran, which is
+ * the only signal that should escalate to killing the container.
+ */
+const KILL_TREE =
+  'p=$(cat "$1" 2>/dev/null); [ -n "$p" ] || exit 0; ' +
+  'kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null; exit 0';
 
 export class ContainerStartTimeoutError extends Error {
   override readonly name = 'ContainerStartTimeoutError';
@@ -91,10 +118,56 @@ export interface CreateContainerOptions {
   user?: { uid: number; gid: number };
   network?: string;
   cpus?: string;
+  /**
+   * SELinux relabelling for every bind mount.
+   *
+   * `'z'` (the default) relabels shared, so more than one container may read
+   * the mount; `'Z'` relabels private to this container; `false` disables
+   * relabelling entirely.
+   *
+   * The default is not neutral, and that is deliberate. On a host with SELinux
+   * enforcing — RHEL, CentOS Stream, Fedora, which is most of what an
+   * enterprise runs — a bind mount without a relabel option is mounted with the
+   * host's label and the container is denied access to it. The failure is a
+   * permission-denied inside the container at the first write, long after
+   * anything points at the mount. A host without SELinux ignores the suffix, so
+   * defaulting to `'z'` costs nothing where it does not apply.
+   *
+   * `'Z'` is the tighter setting and is wrong here: the parent clone's `.git`
+   * is shared by every worktree container on the host, and a private relabel
+   * makes the SECOND container's git fail on a directory the first one
+   * relabelled out from under it.
+   */
+  selinuxLabel?: 'z' | 'Z' | false;
 }
 
 export function containerBin(): string {
   return process.env.CONTAINER_BIN?.trim() || 'podman';
+}
+
+/**
+ * `:z` / `:Z` / nothing, appended to a `--volume` argument.
+ *
+ * `SELINUX_LABEL` is the deployment knob, the same shape as `CONTAINER_BIN`: a
+ * host that needs something other than the default sets it once rather than
+ * every pipeline passing an option. An unrecognised value fails loudly instead
+ * of quietly falling back — a typo here produces exactly the
+ * permission-denied-much-later failure the default exists to prevent.
+ */
+export function selinuxSuffix(label?: 'z' | 'Z' | false): string {
+  const resolved = label ?? envSelinuxLabel();
+  return resolved === false ? '' : `:${resolved}`;
+}
+
+function envSelinuxLabel(): 'z' | 'Z' | false {
+  const raw = process.env.SELINUX_LABEL?.trim();
+  if (!raw) return 'z';
+  if (raw === 'z' || raw === 'Z') return raw;
+  if (['false', 'off', 'none', 'disabled'].includes(raw.toLowerCase())) return false;
+  throw new CwdError(
+    `SELINUX_LABEL="${raw.slice(0, 32)}" is not a valid mount relabel option. ` +
+      `Use "z" (shared, the default), "Z" (private), or "false" to disable relabelling.`,
+  );
 }
 
 /**
@@ -157,23 +230,27 @@ export async function createContainer(options: CreateContainerOptions): Promise<
   // Cosmetic. Labels are the authority — but the name also makes a retried
   // create detect its own half-completed predecessor (below).
   const name = `sdlc-agent-${options.workspaceId}`;
+  const relabel = selinuxSuffix(options.selinuxLabel);
   const args = [
     'create',
     '--name', name,
     ...labelArgs(options.labels),
-    '--volume', `${options.worktreePath}:${CONTAINER_WORKDIR}`,
+    '--volume', `${options.worktreePath}:${CONTAINER_WORKDIR}${relabel}`,
     '--workdir', CONTAINER_WORKDIR,
   ];
 
   if (options.gitDir) {
     assertMountablePath(options.gitDir);
     // Same path inside as outside — see the field comment. Not negotiable.
-    args.push('--volume', `${options.gitDir}:${options.gitDir}`);
+    args.push('--volume', `${options.gitDir}:${options.gitDir}${relabel}`);
   }
 
   for (const mount of options.extraMounts ?? []) {
     assertMountablePath(mount.source);
-    args.push('--volume', `${mount.source}:${mount.target}${mount.readOnly ? ':ro' : ''}`);
+    args.push(
+      '--volume',
+      `${mount.source}:${mount.target}${mount.readOnly ? ':ro' : ''}${relabel}`,
+    );
   }
 
   if (options.user) {
@@ -293,20 +370,86 @@ export async function exec(
 
   const { shell: _shell, onAbort, ...rest } = options;
 
-  // HOME has to be set on the EXEC too, not just at creation. Measured: with
-  // `--userns=keep-id`, `podman exec` re-derives the environment from the
-  // injected passwd entry and the container's own HOME does not survive —
-  // `printenv HOME` comes back empty even when `podman run --env HOME=...` was
-  // given. Every tool writing to `~` fails, silently and much later.
-  return execStream(containerBin(), ['exec', '--env', `HOME=${CONTAINER_HOME}`, containerId, ...inner], {
+  // Every exec records its in-container pid, so an abort can kill THAT process
+  // tree instead of the container. Killing the container was the old
+  // behaviour and it was wrong in both directions: an idle timeout is
+  // classified retryable, and the retry then ran against a container the
+  // timeout itself had destroyed; and a single cancelled step took the whole
+  // sandbox with it, so every later activity failed with "container state
+  // improper" — which is why "worker lost mid-run -> run completes" failed.
+  const pidFile = `${EXEC_PID_DIR}/${randomUUID()}.pid`;
+
+  return execStream(containerBin(), execArgv(containerId, inner, pidFile), {
     ...rest,
     // Killing the local `podman exec` client leaves the in-container process
-    // running. Signal the container itself.
+    // running. Signal the work itself, and fall back to the container only if
+    // we could not reach the process at all — stopping the work is the
+    // guarantee, and a sandbox that outlives a cancelled step is a bonus, not
+    // a licence to leave the agent running.
     onAbort: async () => {
       await onAbort?.();
-      await killOnCancel(containerId);
+      if (!(await killExecTree(containerId, pidFile))) await killOnCancel(containerId);
     },
   });
+}
+
+/**
+ * The full `podman exec` argv, pid wrapper included.
+ *
+ * Separated from `exec` so the shape can be asserted without a container: this
+ * is the layer where an interpolated value would stop being data, and where the
+ * HOME flag and the wrapper's positional arguments have to line up exactly.
+ *
+ * HOME has to be set on the EXEC too, not just at creation. Measured: with
+ * `--userns=keep-id`, `podman exec` re-derives the environment from the
+ * injected passwd entry and the container's own HOME does not survive —
+ * `printenv HOME` comes back empty even when `podman run --env HOME=...` was
+ * given. Every tool writing to `~` fails, silently and much later.
+ */
+export function execArgv(containerId: string, inner: string[], pidFile: string): string[] {
+  return [
+    'exec',
+    '--env',
+    `HOME=${CONTAINER_HOME}`,
+    containerId,
+    // `sh -c <script> <$0> <$1...>`: the script is fixed text and every caller
+    // value arrives as a positional parameter, so nothing the caller supplies
+    // is ever parsed as script.
+    'sh',
+    '-c',
+    PID_WRAPPER,
+    'sh',
+    pidFile,
+    ...inner,
+  ];
+}
+
+/**
+ * Kill one exec'd process tree, leaving the container running.
+ *
+ * `podman exec` gives the exec'd process its own process group and session
+ * (measured: pid == pgid == sid), so a negative-pid signal reaches the command
+ * AND everything it spawned — `npm test` and its children, the agent and its
+ * subprocesses. That property is what makes process-scoped cancellation
+ * possible at all; without it there is no handle on the tree.
+ *
+ * Returns whether the kill could be ATTEMPTED. A pid file that is missing or
+ * empty means nothing had started yet, which is success — there is nothing
+ * running to stop. Only an unreachable container or a shell that will not run
+ * returns false, and that is the one case worth escalating to a container kill.
+ */
+export async function killExecTree(containerId: string, pidFile: string): Promise<boolean> {
+  try {
+    const result = await execStream(
+      containerBin(),
+      ['exec', containerId, 'sh', '-c', KILL_TREE, 'sh', pidFile],
+      { idleTimeoutMs: 30_000 },
+    );
+    return result.exitCode === 0;
+  } catch (error) {
+    console.warn(`[podman] exec-tree kill in ${containerId.slice(0, 12)} failed:`, error);
+    return false;
+  }
 }
 
 /** Stop the work where it runs. Best-effort: the caller is already cancelling. */
