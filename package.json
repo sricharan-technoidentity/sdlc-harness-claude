@@ -1,9 +1,9 @@
 {
-  "name": "sandcastle-temporal",
+  "name": "sdlc-harness-claude",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Durable, auditable sandboxed coding-agent execution: Sandcastle for isolation, Temporal for durability.",
+  "description": "Durable, auditable sandboxed coding-agent execution: Podman for isolation, Temporal for durability.",
   "engines": {
     "node": ">=22"
   },
@@ -15,18 +15,19 @@
     "worker": "tsx --env-file=.env src/example/worker.ts",
     "start": "tsx --env-file=.env src/example/client.ts",
     "approve": "tsx --env-file=.env src/example/approve.ts",
+    "temporal:dev": "temporal server start-dev --db-filename .temporal/temporal.db",
+    "temporal:setup": "tsx --env-file=.env scripts/temporal-setup.ts",
     "check:connection": "tsx --env-file=.env src/lib/connection.ts",
     "check:bundle": "tsx --env-file=.env scripts/check-bundle.ts",
     "test": "vitest run",
-    "hooks:install": "git config core.hooksPath .githooks && chmod +x .githooks/pre-commit && echo 'Secret guard installed.'",
-    "image:build": "docker build -t sdlc-agent:latest --build-arg AGENT_UID=$(id -u) --build-arg AGENT_GID=$(id -g) -f docker/Dockerfile.agent docker",
+    "hooks:install": "git config core.hooksPath .githooks && git update-index --chmod=+x .githooks/pre-commit && echo 'Secret guard installed.'",
+    "image:build": "tsx scripts/build-image.ts",
     "prepare": "npm run hooks:install",
     "drill:agent": "tsx --env-file=.env scripts/agent-drill.ts",
     "audit": "tsx --env-file=.env scripts/audit-history.ts",
     "drill:resume": "tsx --env-file=.env scripts/resume-drill.ts"
   },
   "dependencies": {
-    "@ai-hero/sandcastle": "0.12.0",
     "@standard-schema/spec": "^1.1.0",
     "@temporalio/activity": "^1.14.0",
     "@temporalio/client": "^1.14.0",
@@ -39,6 +40,6 @@
     "@types/node": "^22.10.5",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
-    "vitest": "^2.1.8"
+    "vitest": "^4.1.11"
   }
 }

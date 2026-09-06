@@ -1,9 +1,9 @@
 /**
  * Structured output extraction.
  *
- * Sandcastle ships `Output.object({ tag, schema })`, but only on the top-level
- * `run()` — `SandboxRunOptions` has no `output` field (verified in 0.12.0, see
- * docs/sandcastle-api-notes.md). We need the long-lived `Sandbox` handle for
+ * Sandcastle shipped `Output.object({ tag, schema })`, but only on the top-level
+ * `run()` — `SandboxRunOptions` had no `output` field (verified in 0.12.0; the
+ * Sandcastle API notes were removed at cutover). We need the long-lived `Sandbox` handle for
  * worker affinity and for `exec`-ing tests against the same worktree, so we
  * keep `sandbox.run()` and do the extraction here.
  *

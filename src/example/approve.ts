@@ -40,6 +40,14 @@ try {
     console.log(`${approved ? 'Approved' : 'Rejected'} ${workflowId} as "${reviewer}".`);
     console.log(`This decision is now in the workflow's event history.`);
   }
+} catch (error) {
+  // A reviewer running this has a workflow id and an intent, not a stack trace
+  // budget. Name what failed; the id is the thing they can act on.
+  console.error(
+    `\n[fail] Could not reach workflow "${workflowId}".\n` +
+      `       ${error instanceof Error ? error.message : String(error)}`,
+  );
+  process.exitCode = 1;
 } finally {
   await client.connection.close();
 }

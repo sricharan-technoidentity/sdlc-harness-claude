@@ -90,8 +90,15 @@ if (kind === 'fleet') {
   });
 }
 
+// The local dev server serves its own UI on 8233; printing a Cloud URL for a
+// local run sends the reader somewhere the workflow does not exist.
+const watchUrl =
+  config.profile === 'local'
+    ? `http://localhost:8233/namespaces/${config.namespace}/workflows/${workflowId}`
+    : `https://cloud.temporal.io/namespaces/${config.namespace}/workflows/${workflowId}`;
+
 console.log(`started : ${workflowId}`);
-console.log(`watch   : https://cloud.temporal.io/namespaces/${config.namespace}/workflows/${workflowId}`);
+console.log(`watch   : ${watchUrl}`);
 if (kind === 'issue') {
   console.log(`approve : npm run approve -- --workflow-id ${workflowId}`);
   console.log(`status  : npm run approve -- --workflow-id ${workflowId} --status`);

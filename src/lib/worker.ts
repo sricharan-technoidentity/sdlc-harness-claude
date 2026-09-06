@@ -2,20 +2,24 @@
  * Dual-worker bootstrap: the TypeScript stand-in for Go's Sessions API.
  *
  * One process, two Workers:
- *   - shared queue: workflows + provisionWorkspace (placement-free)
+ *   - shared queue: workflows + prepareRepo (placement-free)
  *   - unique queue: everything that touches a live worktree on this host
  *
  * Both share one activity object, so both see the same in-process registry.
  * That shared Map is the whole point — it is why the unique queue must exist.
  */
 import { NativeConnection, Worker } from '@temporalio/worker';
-import { docker } from '@ai-hero/sandcastle/sandboxes/docker';
-import { claudeCode, type AgentProvider, type SandboxProvider } from '@ai-hero/sandcastle';
+// @temporalio/proto is CommonJS, and Node cannot statically detect
+// `temporal` as a named export from it — a named ESM import typechecks and
+// then throws SyntaxError at boot. The default import is module.exports.
+import protos from '@temporalio/proto';
 import path from 'node:path';
 import { uniqueTaskQueue } from '#lib/affinity';
 import { createActivities } from '#lib/activities';
+import { kiro } from '#lib/runtime/agents/kiro';
+import type { AgentRunner } from '#lib/runtime/agent';
 import * as registry from '#lib/registry';
-import { initOwnership, reapOrphans } from '#lib/reaper';
+import { reapOrphans } from '#lib/reaper';
 
 /**
  * What SIGTERM means to a worker holding live sandboxes.
@@ -32,7 +36,7 @@ import { initOwnership, reapOrphans } from '#lib/reaper';
  *            GracefulShutdownPeriodExpiredError and abandons cleanup, so it must
  *            sit above graceMs with room for teardown.
  *
- * A cancelled runAgent does not lose work: the commits are on
+ * A cancelled agent run does not lose work: the commits are on
  * `agent/<workflowId>` (invariant 1). It costs a re-clone, a fresh container,
  * and a restarted agent conversation — plus the 60s scheduleToStartTimeout the
  * workflow must wait out before it gives up on this worker's pinned queue.
@@ -43,33 +47,25 @@ export interface DrainPolicy {
 }
 
 /**
- * The intended drain policy: let a healthy run finish, cut off a wedged one.
+ * The drain policy: let a healthy run finish, cut off a wedged one.
  *
- * NOT IN EFFECT TODAY. These values are passed to Worker.create() as
- * shutdownGraceTime/shutdownForceTime, and they are the right values — but the
- * SIGTERM handler in run() exits before the SDK can honour them. Fixing that is
- * open work; see docs/aws-verification.md F4 for two failed attempts and the
- * evidence from each. Kept here rather than deleted so the policy decision
- * survives, and so the fix is a change to one function instead of a rediscovery.
- *
- * 600s is not an arbitrary round number — it is the bound sandcastle already
+ * 600s is not an arbitrary round number — it is the same bound the runtime
  * applies to agent idleness (`AgentIdleTimeoutError`). An agent still making
  * progress finishes inside it; one that has stopped making progress was going
  * to fail at the same mark anyway. Force sits above grace with room for
  * container teardown, so the worker gives up deliberately rather than being
  * killed mid-cleanup.
  *
- * Callers deploying this elsewhere should revisit both numbers together with
- * systemd's TimeoutStopSec (see deploy/aws/sdlc-worker.service), which must
- * exceed `forceMs` — otherwise systemd SIGKILLs the process before it can
- * abandon cleanup on its own terms, and the containers become crash-orphans for
- * the next boot's reaper.
+ * Callers deploying under systemd should revisit both numbers together with
+ * TimeoutStopSec, which must exceed `forceMs` — otherwise systemd SIGKILLs the
+ * process before it can abandon cleanup on its own terms, and the containers
+ * become crash-orphans for the next boot's reaper.
  */
 export function drainPolicy(): DrainPolicy {
   return { graceMs: 600_000, forceMs: 660_000 };
 }
 
-export interface SandcastleWorkerOptions {
+export interface AgentWorkerOptions {
   connection: NativeConnection;
   namespace: string;
   sharedTaskQueue: string;
@@ -77,55 +73,90 @@ export interface SandcastleWorkerOptions {
   workflowsPath: string;
   /** Overrides {@link drainPolicy} — tests use this to drain instantly. */
   drain?: DrainPolicy;
-  /** Defaults to docker() with the image from SANDCASTLE_IMAGE. */
-  sandbox?: SandboxProvider;
-  /** Defaults to claudeCode() with the model from AGENT_MODEL. */
-  agent?: AgentProvider;
+  /** Defaults to kiro() configured from AGENT_* env. What B4 invokes. */
+  agentRunner?: AgentRunner;
   repoRoot?: string;
   logRoot?: string;
+  /**
+   * Concurrent activity executions per worker. Temporal's default (100) assumes
+   * cheap tasks; the unit of work here is a running container, so set this to
+   * what the host can actually hold. Applies to both queues.
+   */
+  maxConcurrentActivities?: number;
+  /** Concurrent workflow task executions on the shared-queue worker. */
+  maxConcurrentWorkflowTasks?: number;
 }
 
-export interface SandcastleWorkers {
+export interface AgentWorkers {
   run(): Promise<void>;
   uniqueTaskQueue: string;
 }
 
-export async function createSandcastleWorkers(
-  options: SandcastleWorkerOptions,
-): Promise<SandcastleWorkers> {
+export async function createAgentWorkers(
+  options: AgentWorkerOptions,
+): Promise<AgentWorkers> {
   const uniqueQueue = uniqueTaskQueue();
   const logRoot = path.resolve(options.logRoot ?? process.env.AGENT_LOG_ROOT ?? './logs');
 
   // Before serving anything: collect containers left behind by workers that
-  // died without cleaning up. Only pids that are demonstrably gone are touched,
-  // so a live sibling on this host is unaffected.
-  initOwnership(logRoot);
-  const reaped = await reapOrphans();
+  // died without cleaning up. Ownership is a container LABEL, so this is a
+  // query against podman's own storage; liveness of a foreign owner is
+  // established by asking Temporal whether the owner's pinned queue still has
+  // a poller — the only source of truth that cannot go stale with a process.
+  const { TaskQueueKind, TaskQueueType } = protos.temporal.api.enums.v1;
+  const reaped = await reapOrphans({
+    isWorkerAlive: async (taskQueue) => {
+      const description = await options.connection.workflowService.describeTaskQueue({
+        namespace: options.namespace,
+        taskQueue: { name: taskQueue, kind: TaskQueueKind.TASK_QUEUE_KIND_NORMAL },
+        taskQueueType: TaskQueueType.TASK_QUEUE_TYPE_ACTIVITY,
+      });
+      return (description.pollers?.length ?? 0) > 0;
+    },
+  });
   if (reaped > 0) console.log(`[worker] reaped ${reaped} orphaned container(s) from dead workers.`);
 
   const activities = createActivities({
-    agent:
-      options.agent ??
-      claudeCode(process.env.AGENT_MODEL ?? 'claude-sonnet-4-6', {
-        // The agent runs inside a container with no reviewer at the keyboard,
-        // on a throwaway branch. Prompting for permission would just stall
-        // until the idle timeout fires.
-        permissionMode: 'bypassPermissions',
+    // The first-party agent. Effort and model come from the
+    // environment so a fleet can be retuned without a redeploy.
+    agentRunner:
+      options.agentRunner ??
+      kiro({
+        effort: process.env.AGENT_EFFORT,
+        model: process.env.AGENT_MODEL,
+        // An MCP server that fails to start silently changes what the agent can
+        // do. Better to fail the run and say so.
+        requireMcpStartup: true,
       }),
-    sandbox:
-      options.sandbox ??
-      docker({
-        imageName: process.env.SANDCASTLE_IMAGE ?? 'sdlc-agent:latest',
-        // Secrets reach the agent here and ONLY here. They are never written
-        // into prompts and never returned from activities, so they cannot
-        // reach a Temporal payload.
-        env: {
-          ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? '',
-          GH_TOKEN: process.env.GH_TOKEN ?? '',
-        },
-      }),
-    repoRoot: path.resolve(options.repoRoot ?? process.env.WORKTREE_ROOT ?? './worktrees'),
+    // REPO_ROOT is the honest name: it holds the host clones, and worktrees
+    // live under `<repoRoot>/.worktrees`. WORKTREE_ROOT is read as a legacy
+    // alias — it named the thing it indirectly placed, not the thing it set.
+    repoRoot: path.resolve(
+      options.repoRoot ?? process.env.REPO_ROOT ?? process.env.WORKTREE_ROOT ?? './worktrees',
+    ),
     logRoot,
+
+    // Secrets reach the agent HERE and only here: they land in the container's
+    // environment, never in a prompt, never in an activity result, and so never
+    // in a Temporal payload (invariant 3).
+    image: process.env.AGENT_IMAGE ?? 'sdlc-agent:latest',
+    containerEnv: {
+      KIRO_API_KEY: process.env.KIRO_API_KEY,
+      GH_TOKEN: process.env.GH_TOKEN,
+    },
+    // Rootless podman maps a bare --user through a user namespace onto a subuid
+    // that owns nothing in the bind mount, so the container must run as the
+    // HOST uid with --userns=keep-id. On Windows
+    // there is no meaningful host uid, and the mount is unusable for git
+    // anyway — runtime/podman.ts rejects that configuration explicitly.
+    containerUser:
+      process.getuid && process.getgid
+        ? { uid: process.getuid(), gid: process.getgid() }
+        : undefined,
+
+    // No agent binary mount: the image carries the real Kiro CLI (installed by
+    // docker/Containerfile.agent), authenticated by the KIRO_API_KEY injected
+    // above.
   });
 
   const drain = options.drain ?? drainPolicy();
@@ -138,6 +169,8 @@ export async function createSandcastleWorkers(
     activities,
     shutdownGraceTime: drain.graceMs,
     shutdownForceTime: drain.forceMs,
+    maxConcurrentActivityTaskExecutions: options.maxConcurrentActivities,
+    maxConcurrentWorkflowTaskExecutions: options.maxConcurrentWorkflowTasks,
   });
 
   // No workflowsPath: this worker only serves pinned activities, so it needs no
@@ -149,6 +182,7 @@ export async function createSandcastleWorkers(
     activities,
     shutdownGraceTime: drain.graceMs,
     shutdownForceTime: drain.forceMs,
+    maxConcurrentActivityTaskExecutions: options.maxConcurrentActivities,
   });
 
   const stopReaper = registry.startReaper();
@@ -156,41 +190,43 @@ export async function createSandcastleWorkers(
   return {
     uniqueTaskQueue: uniqueQueue,
     async run() {
-      // SIGTERM stops this worker PROMPTLY. It does not drain.
+      // SIGTERM/SIGINT initiate a DRAIN, not an exit.
       //
-      // Do not read the drainPolicy() values above as a promise that in-flight
-      // agent runs are allowed to finish — they are not, today. Two attempts to
-      // make them are recorded in docs/aws-verification.md F4; both produced a
-      // worker that logged a 600-second drain and then killed the agent inside
-      // one second, which is worse than not claiming to drain at all.
+      // Worker.shutdown() stops polling immediately and then lets in-flight
+      // activities run out the grace window (drainPolicy, above). The two
+      // run() promises resolve when the drain completes — or reject with
+      // GracefulShutdownPeriodExpiredError past the force deadline, in which
+      // case the finally below still runs. The two failure modes this
+      // replaces: exiting before the SDK could honour the grace values (the
+      // handler raced run()), and closing workspaces under live activities
+      // (registry.closeAll() before the drain).
       //
-      // What this costs: a planned stop (rolling deploy, instance refresh,
-      // scale-in) discards in-flight runs. It costs re-work, never the work —
-      // the commits are on agent/<workflowId>, so the workflow re-provisions and
-      // completes (invariant 1, proven by the Gate 3 termination drill). The
-      // bill is a fresh clone, a fresh container, a restarted agent
-      // conversation, and the ~3m45s heartbeat detection before recovery starts.
-      //
-      // Closing workspaces explicitly is the part that does matter: containers
-      // outlive this process otherwise, and a crash-orphan is only collected by
-      // the next worker's startup reaper.
-      const shutdown = async (signal: string) => {
+      // What a cancelled run costs when grace expires: re-work, never the
+      // work — the commits are on agent/<workflowId>, so the workflow
+      // re-provisions and completes (invariant 1).
+      const shutdown = (signal: string) => {
         console.log(
-          `\n[worker] ${signal} — stopping; closing ${registry.size()} workspace(s). ` +
-            `In-flight agent runs are NOT drained (see docs/aws-verification.md F4).`,
+          `\n[worker] ${signal} — draining: no new work, in-flight activities have ` +
+            `${Math.round(drain.graceMs / 1000)}s to finish (${registry.size()} workspace(s) open).`,
         );
         stopReaper();
-        await registry.closeAll();
-        process.exit(0);
+        shared.shutdown();
+        pinned.shutdown();
       };
-      process.once('SIGINT', () => void shutdown('SIGINT'));
-      process.once('SIGTERM', () => void shutdown('SIGTERM'));
+      process.once('SIGINT', () => shutdown('SIGINT'));
+      process.once('SIGTERM', () => shutdown('SIGTERM'));
 
       try {
         await Promise.all([shared.run(), pinned.run()]);
       } finally {
+        // Only reached after the drain: containers of activities still in
+        // flight were cancelled by Core first (grace expiry), so nothing live
+        // is pulled from under a running agent here. What remains — stopped
+        // containers, worktrees — is collected so a planned stop leaves no
+        // orphans for the next boot's reaper.
         stopReaper();
         await registry.closeAll();
+        await options.connection.close();
       }
     },
   };

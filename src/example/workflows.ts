@@ -14,6 +14,7 @@ import {
   defineSignal,
   log,
   setHandler,
+  upsertSearchAttributes,
   sleep,
   workflowInfo,
 } from '@temporalio/workflow';
@@ -26,7 +27,7 @@ import type { ImplementReport } from '#lib/schemas';
 export * from './cve-workflows.js';
 
 /* ------------------------------------------------------------------ *
- * Phase 1 / 2 gates — kept because they are the cheapest way to prove
+ * Smoke pipelines — kept because they are the cheapest way to prove
  * connectivity and the sandbox path independently of the agent.
  * ------------------------------------------------------------------ */
 
@@ -132,6 +133,27 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
   const status: Status = { stage: 'provisioning', attempt: 0, testsPassing: false };
   let decision: { approved: boolean; reviewer?: string } | undefined;
 
+  /**
+   * Stage transitions are recorded twice, on purpose.
+   *
+   * `status` answers a Query — live, cheap, but only while the workflow is
+   * running and only if you know which workflow to ask. The search attributes
+   * make the same state queryable across the whole fleet without opening
+   * anything: `temporal workflow list --query "SdlcStage = 'awaiting-approval'"`
+   * is the review queue.
+   */
+  const enterStage = (stage: Stage) => {
+    status.stage = stage;
+    upsertSearchAttributes({ SdlcStage: [stage] });
+  };
+
+  upsertSearchAttributes({
+    SdlcRepo: [input.repoUrl],
+    SdlcBranch: [branch],
+    SdlcIssueNumber: [input.issueNumber],
+    SdlcStage: ['provisioning'],
+  });
+
   setHandler(statusQuery, () => status);
   setHandler(approveSignal, (payload) => {
     // Signals can arrive before the gate is reached; recording it here means
@@ -142,6 +164,9 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
   return withWorkspace({ repoUrl: input.repoUrl, branch }, async (ws) => {
     let failureTail: string | undefined;
     let priorSession: string | undefined;
+    // The branch state the reviewer is shown. Carried across the gate so
+    // publish can refuse if recovery rebuilt the branch after approval.
+    let approvedCommitShas: string[] | undefined;
     const reports: ImplementReport[] = [];
     let attempt = 0;
 
@@ -150,10 +175,10 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
     // and one activity per attempt makes each attempt an auditable step in
     // event history.
     for (attempt = 1; attempt <= maxAttempts; attempt++) {
-      status.stage = 'implementing';
+      enterStage('implementing');
       status.attempt = attempt;
 
-      const run = await ws.runAgent({
+      const run = await ws.runIteration({
         promptFile: 'prompts/implement-issue.md',
         promptArgs: {
           ISSUE_NUMBER: input.issueNumber,
@@ -161,6 +186,7 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
           ISSUE_BODY: input.issueBody ?? '',
           PREVIOUS_FAILURE: failureTail ?? '',
         },
+        iteration: attempt,
         // Continue the previous attempt's conversation so the agent remembers
         // its own earlier work. Without this each attempt is a cold agent that
         // rediscovers the repo — and reports as if it were the only one.
@@ -170,11 +196,12 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
       });
 
       priorSession = run.sessionId;
+      approvedCommitShas = run.commitShas;
       const report = run.output as ImplementReport | undefined;
       if (report) reports.push(report);
       status.report = report;
 
-      status.stage = 'testing';
+      enterStage('testing');
       const tests = await ws.exec(testCommand);
 
       if (tests.exitCode === 0) {
@@ -201,7 +228,7 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
     // The durable gate. This survives worker restarts and deploys — the
     // workflow is not running code while it waits, it is durable state on the
     // server. It can sit here for days at zero cost.
-    status.stage = 'awaiting-approval';
+    enterStage('awaiting-approval');
     const decided = await condition(() => decision !== undefined, input.approvalTimeout ?? '7 days');
 
     if (!decided) {
@@ -222,13 +249,14 @@ export async function issueToPr(input: IssueToPrInput): Promise<IssueToPrResult>
       });
     }
 
-    status.stage = 'publishing';
+    enterStage('publishing');
     const publish = await ws.publish({
       title: `Fix #${input.issueNumber}: ${input.issueTitle}`,
       body: prBody(input, reports, attempt),
+      expectCommitShas: approvedCommitShas,
     });
 
-    status.stage = 'done';
+    enterStage('done');
     return { branch: ws.branch, attempts: attempt, reports, publish };
   });
 }

@@ -24,5 +24,11 @@ dist/
 .idea/
 .vscode/
 
+# Claude Code — local tool config (skills/commands/hooks live here per machine)
+.claude/
+
+# Devin CLI — local tool config (instructions, optimization prompts)
+.devin/
+
 # Internal memo — stays on this machine, never in the shared repo.
 docs/internal-summary.md

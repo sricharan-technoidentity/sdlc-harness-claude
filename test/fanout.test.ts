@@ -10,7 +10,7 @@ import { Worker } from '@temporalio/worker';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import type { Activities } from '#lib/activities';
-import type { ExecInput, ProvisionWorkspaceInput } from '#lib/types';
+import type { ExecInput } from '#lib/types';
 
 const workflowsPath = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -49,12 +49,39 @@ function mockActivities(options: FleetMockOptions): Activities {
     async ping(label: string) {
       return label;
     },
-    async provisionWorkspace(input: ProvisionWorkspaceInput) {
-      const workspaceId = `ws-${workspaceRepo.size}`;
-      workspaceRepo.set(workspaceId, input.repoUrl);
-      return { workspaceId, taskQueue: TASK_QUEUE, branch: input.branch };
+    // A2 carries the repo identity and decides placement; A3 is where a
+    // workspace id first exists, so the repo mapping is completed there.
+    async prepareRepo(input: { repoUrl: string }) {
+      return { repoPath: input.repoUrl, taskQueue: TASK_QUEUE, defaultBranch: 'main' };
     },
-    async teardownWorkspace() {},
+    async createWorktree(input: { repoPath: string; branch: string }) {
+      const workspaceId = `ws-${workspaceRepo.size}`;
+      workspaceRepo.set(workspaceId, input.repoPath);
+      return {
+        workspaceId,
+        worktreePath: `/worktrees/${workspaceId}`,
+        branch: input.branch,
+        baseRef: 'main',
+      };
+    },
+    async startContainer() {
+      return { containerId: 'abc123def456', containerWorkdir: '/home/agent/workspace' };
+    },
+    async verifyWorkspace() {
+      return {
+        podmanVersion: 'running',
+        gitVersion: 'git version 2.43.0',
+        uidGidOk: true,
+        containerUser: '1000:1000',
+      };
+    },
+    async stopContainer() {
+      return { stopped: true };
+    },
+    async removeWorktree() {
+      return {};
+    },
+    async unregisterWorkspace() {},
     async execInSandbox(input: ExecInput) {
       const repo = workspaceRepo.get(input.workspaceId) ?? '';
 
@@ -76,12 +103,45 @@ function mockActivities(options: FleetMockOptions): Activities {
         logPath: '/tmp/x.log',
       };
     },
-    async runAgent() {
+    // B1 + B4. The agent-run counter lives here because invokeAgent is the step
+    // that actually costs something — the whole point of the pre-check is to
+    // avoid reaching it.
+    async renderPrompt(input: { iteration: number }) {
+      return {
+        promptPath: `/home/agent/workspace/.sdlc/prompt-${input.iteration}.md`,
+        promptBytes: 512,
+      };
+    },
+    async invokeAgent() {
       agentRuns++;
       return {
-        commitShas: ['abc1234'],
+        exitCode: 0,
+        completionSignal: '<promise>COMPLETE</promise>',
         sessionId: `session-${agentRuns}`,
         logPath: '/tmp/agent.log',
+        linesSeen: 9,
+      };
+    },
+    // B2 / B3 / B5 — the session chain.
+    async resolveResumeSession(input: { requestedSessionId?: string }) {
+      return input.requestedSessionId
+        ? { sessionId: input.requestedSessionId, source: 'input' }
+        : { source: 'none' };
+    },
+    async restoreSession(input: { sessionId: string }) {
+      return { sessionFilePath: `/home/agent/.kiro/sessions/${input.sessionId}.json` };
+    },
+    async captureSession(input: { expectedSessionId?: string }) {
+      return input.expectedSessionId
+        ? {
+            sessionId: input.expectedSessionId,
+            sessionFilePath: `/logs/sessions/${input.expectedSessionId}.json`,
+          }
+        : {};
+    },
+    // B6 + B7.
+    async extractReport() {
+      return {
         output: {
           summary: 'Bumped lodash to the fixed version.',
           filesChanged: ['package.json'],
@@ -91,14 +151,21 @@ function mockActivities(options: FleetMockOptions): Activities {
         },
       };
     },
-    async publishBranch() {
-      return {
-        branch: 'agent/x',
-        mode: 'local' as const,
-        commitShas: ['abc1234'],
-        prUrl: undefined,
-        prNumber: undefined,
-      };
+    async collectCommits() {
+      return { commitShas: ['abc1234'], baseRef: 'main' };
+    },
+    // C1-C4, local mode.
+    async detectPublishBase() {
+      return { baseRef: 'main', commitShas: ['abc1234'] };
+    },
+    async checkRemote() {
+      return { hasRemote: false, isGitHub: false };
+    },
+    async pushBranch() {
+      return { pushed: true };
+    },
+    async openPullRequest() {
+      return { prUrl: undefined, prNumber: undefined };
     },
     // Exposed so tests can assert on agent invocations.
     __agentRuns: () => agentRuns,

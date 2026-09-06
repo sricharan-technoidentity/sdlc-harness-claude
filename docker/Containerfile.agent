@@ -1,10 +1,13 @@
 # Sandbox image for coding agents.
 #
-# Sandcastle bind-mounts a host git worktree into this container, so the agent
-# writes straight to the host filesystem — no sync step. That makes UID/GID
-# alignment matter: files created inside must be owned by the host user, or the
-# host cannot commit them. AGENT_UID/AGENT_GID are passed by
-# `sandcastle docker build-image` on Linux/macOS.
+# A host git worktree is bind-mounted in, so the agent writes straight to the
+# host filesystem — no sync step. That makes UID/GID alignment matter: files
+# created inside must be owned by the host user, or the host cannot commit them.
+# AGENT_UID/AGENT_GID are passed by `npm run image:build`.
+#
+# Built with `podman build` (OCI format). The name is Containerfile rather than
+# Dockerfile for honesty about which engine builds it; the contents are portable
+# either way.
 FROM node:22-bookworm-slim
 
 ARG AGENT_UID=1000
@@ -18,9 +21,9 @@ ARG AGENT_GID=1000
 #
 # Building the image ON the worker is a POC shortcut. The production fix is to
 # build once in CI, push to ECR, and have workers `docker pull` over 443 -- then
-# no worker ever needs apt or port 80. See docs/aws-verification.md F1.
+# no worker ever needs apt or port 80.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      git curl ca-certificates jq ripgrep less procps openssh-client \
+      git curl ca-certificates jq ripgrep less procps openssh-client unzip \
     && rm -rf /var/lib/apt/lists/*
 
 # GitHub CLI — used by publishBranch to open the PR from inside the sandbox,
@@ -32,7 +35,12 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
     && apt-get update && apt-get install -y --no-install-recommends gh \
     && rm -rf /var/lib/apt/lists/*
 
-RUN npm install -g @anthropic-ai/claude-code
+# Kiro CLI replaces the Claude Code CLI.
+#
+# Installed AFTER the USER switch below, not here: the vendor installer places
+# the binaries under the invoking user's ~/.local/bin, so running it as root
+# would put them somewhere the agent user cannot reach. See the install step
+# further down.
 
 # Create a user at the HOST's uid/gid so bind-mounted files come out owned by
 # the host user — without that, the host cannot commit what the agent wrote.
@@ -55,7 +63,14 @@ RUN set -eu; \
 # Numeric, because the account may be named `agent`, `node`, or nothing at all
 # depending on which ids the host uses.
 USER ${AGENT_UID}:${AGENT_GID}
+
+# Do NOT rely on this at runtime. `--userns=keep-id` injects a passwd entry for
+# the host uid which displaces this value, and `podman exec` re-derives its own
+# environment — measured result was an EMPTY HOME, which breaks every write to
+# `~` including Kiro's session store. runtime/podman.ts therefore sets HOME
+# explicitly on both create and exec. This line is for `podman run` by hand.
 ENV HOME=/home/agent
+ENV PATH=/home/agent/.local/bin:$PATH
 WORKDIR /workspace
 
 # Trust the bind-mounted worktree: it is owned by the host user, and git
@@ -72,5 +87,21 @@ RUN git config --global --add safe.directory '*' \
 # push time instead, so the token exists only in process memory.
 RUN git config --global credential.'https://github.com'.helper \
       '!f() { test "$1" = get && echo "username=x-access-token" && echo "password=$GH_TOKEN"; }; f'
+
+# Kiro CLI, headless. Installed as the agent user so the
+# binaries land in a ~/.local/bin that user can actually execute.
+#
+# NOT PINNED, and that is a known weakness rather than an oversight: the vendor
+# ships an installer script rather than a versioned artifact URL, so the image is
+# only reproducible to the day it was built. Pinning needs a published artifact
+# path; until then `kiro-cli --version` inside a built image is the record of
+# what you actually have.
+#
+# The installer is Linux/macOS only — it rejects anything else outright, which is
+# why the worker runs inside WSL2 rather than on Windows.
+RUN curl -fsSL https://cli.kiro.dev/install -o /tmp/kiro-install.sh \
+    && bash /tmp/kiro-install.sh --force \
+    && rm -f /tmp/kiro-install.sh \
+    && kiro-cli --version
 
 CMD ["sleep", "infinity"]
